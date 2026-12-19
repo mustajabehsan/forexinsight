@@ -8,7 +8,7 @@ import winreg
 
 APP_NAME = "Forex Insight"
 APP_ID = "ForexInsight"                     # registry / mutex / taskbar identity
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.4.0"
 REG_KEY = r"Software\ForexInsight"          # written by the installer too
 
 # Names used before the rename to Forex Insight (settings are carried over).

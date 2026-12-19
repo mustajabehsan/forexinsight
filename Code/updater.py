@@ -9,9 +9,11 @@ The website hosts a small manifest next to the installer:
      "notes": "What changed"}
 
 The installed app checks it shortly after start and every few hours. When the
-version is newer it downloads the installer in the background, verifies the
-SHA-256, shows a short notice, then runs the installer silently. The installer
-closes this app and starts the new version when it's done.
+version is newer it downloads the installer in the background and verifies the
+SHA-256, then asks the user: "Update now", "In 1 hour" or "Tomorrow". A
+snooze is saved in cfg["update_snooze"], so it survives a restart, and while an
+update waits the right-click menu offers "Install update <version>". Installing
+runs the installer silently; it closes this app and starts the new version.
 
 build/publish.ps1 writes latest.json and uploads both files.
 """
@@ -34,6 +36,8 @@ MANIFEST_URL = os.environ.get("FOREX_INSIGHT_UPDATE_URL",
 FIRST_CHECK_MS = 45 * 1000
 CHECK_EVERY_MS = 6 * 3600 * 1000
 BUSY_RETRY_MS = 20 * 1000            # wait while the user has a menu/chart open
+SNOOZE_CHOICES = (("In 1 hour", 3600), ("Tomorrow", 24 * 3600))
+CLOSE_SNOOZE = 3600                  # closing the prompt = ask again in an hour
 NOTICE_MS = 3500                     # how long the "Updating…" notice shows before installing
 RETRY_SAME_AFTER = 24 * 3600         # don't retry a version that failed to install for a day
 MAX_SIZE = 300 * 1024 * 1024
@@ -117,6 +121,9 @@ class Updater:
         self.result = None
         self.manual = False
         self.notice = None
+        self.prompt = None
+        self.pending = None              # (manifest, installer path) waiting for the user
+        self._remind_id = None
 
     def start(self):
         if FROZEN or "FOREX_INSIGHT_UPDATE_URL" in os.environ:
@@ -128,6 +135,10 @@ class Updater:
 
     # checking -----------------------------------------------------------------
     def check(self, manual=False):
+        if manual and self.pending is not None:      # already downloaded: just ask
+            self.hide_notice()
+            self.show_prompt(*self.pending)
+            return
         if self.thread is not None:
             if manual:
                 self.manual = True
@@ -163,18 +174,62 @@ class Updater:
         self.thread = None
         kind, value = self.result
         if kind == "ready":
-            self._install_when_idle(*value)
+            self.pending = value
+            if self.manual:
+                self.hide_notice()
+            self._offer(*value, manual=self.manual)
         elif self.manual:
             if kind == "error":
                 self.show_notice("Couldn't check for updates. Try again later.", 4000)
             else:
                 self.show_notice(f"Forex Insight {APP_VERSION} is up to date.", 3000)
 
-    # installing ---------------------------------------------------------------
-    def _install_when_idle(self, m, path):
-        if self.busy() and not self.manual:
-            self.root.after(BUSY_RETRY_MS, lambda: self._install_when_idle(m, path))
+    # asking -------------------------------------------------------------------
+    def pending_version(self):
+        """Version of a downloaded update waiting to be installed, or None."""
+        return self.pending[0]["version"] if self.pending else None
+
+    def _offer(self, m, path, manual=False):
+        """Ask about this update now, or when its snooze runs out."""
+        self._cancel_remind()
+        if self.prompt is not None:
             return
+        if not manual:
+            snooze = self.cfg.get("update_snooze") or {}
+            left = snooze.get("until", 0) - time.time()
+            if snooze.get("version") == m["version"] and left > 0:
+                self._remind(m, path, left * 1000)
+                return
+            if self.busy():
+                self._remind(m, path, BUSY_RETRY_MS)
+                return
+        self.show_prompt(m, path)
+
+    def _remind(self, m, path, ms):
+        ms = int(min(max(ms, 1000), CHECK_EVERY_MS))
+        self._remind_id = self.root.after(ms, lambda: self._offer(m, path))
+
+    def _cancel_remind(self):
+        if self._remind_id is not None:
+            self.root.after_cancel(self._remind_id)
+            self._remind_id = None
+
+    def _snooze(self, m, path, seconds):
+        self.hide_prompt()
+        self.cfg["update_snooze"] = {"version": m["version"], "until": time.time() + seconds}
+        save_config(self.cfg)
+        self._remind(m, path, seconds * 1000)
+
+    def install_now(self):
+        """Install the waiting update (the menu's "Install update" item)."""
+        if self.pending is not None:
+            self._start_install(*self.pending)
+
+    # installing ---------------------------------------------------------------
+    def _start_install(self, m, path):
+        self.hide_prompt()
+        self._cancel_remind()
+        self.cfg.pop("update_snooze", None)
         self.show_notice(f"Updating Forex Insight to {m['version']}…", NOTICE_MS + 2000)
         self.root.after(NOTICE_MS, lambda: self._install(m, path))
 
@@ -214,16 +269,7 @@ class Updater:
         x = min(max(0, ax + aw // 2 - w // 2), sw - w - round(8 * s))
         win.geometry(f"+{x}+{ay - h - round(10 * s)}")
         win.update_idletasks()
-        try:                                       # Windows 11 rounded corners + border
-            import ctypes
-            hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
-            pref = ctypes.c_int(2)
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), 4)
-            r, g, b = c["border"]
-            color = ctypes.c_uint(r | (g << 8) | (b << 16))
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(color), 4)
-        except Exception:
-            pass
+        _round_corners(win, c["border"])
         win.bind("<Button-1>", lambda e: self.hide_notice())
         if ms:
             win.after(ms, lambda w=win: self.hide_notice(w))
@@ -235,3 +281,93 @@ class Updater:
             except tk.TclError:
                 pass
             self.notice = None
+
+    # prompt -------------------------------------------------------------------
+    def show_prompt(self, m, path):
+        """Ask whether to install now: "Update now", "In 1 hour" or "Tomorrow"."""
+        from chart_popup import DARK, LIGHT, _rgb_hex
+        c = LIGHT if self.light else DARK
+        hx = lambda k: _rgb_hex(c[k])
+        self.hide_prompt()
+        s = self.s
+        pad = round(16 * s)
+        win = self.prompt = tk.Toplevel(self.root)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.configure(bg=hx("bg"))
+        body = tk.Frame(win, bg=hx("bg"), padx=pad, pady=round(14 * s))
+        body.pack(fill="both", expand=True)
+
+        head = tk.Frame(body, bg=hx("bg"))
+        head.pack(fill="x")
+        tk.Label(head, text="Update available", bg=hx("bg"), fg=hx("fg"),
+                 font=("Segoe UI Semibold", 11)).pack(side="left")
+        close = tk.Label(head, text="\u2715", bg=hx("bg"), fg=hx("dim"),
+                         font=("Segoe UI", 9), cursor="hand2", padx=round(4 * s))
+        close.pack(side="right")
+        close.bind("<Button-1>", lambda e: self._snooze(m, path, CLOSE_SNOOZE))
+
+        tk.Label(body, text=f"Forex Insight {m['version']} is ready to install. "
+                            f"You have {APP_VERSION}.",
+                 bg=hx("bg"), fg=hx("dim"), font=("Segoe UI", 9), justify="left",
+                 wraplength=round(300 * s)).pack(anchor="w", pady=(round(4 * s), 0))
+        notes = str(m.get("notes") or "").strip()
+        if notes:
+            tk.Label(body, text=f"What's new: {notes}", bg=hx("bg"), fg=hx("fg"),
+                     font=("Segoe UI", 9), justify="left",
+                     wraplength=round(300 * s)).pack(anchor="w", pady=(round(6 * s), 0))
+        tk.Label(body, text="The app restarts by itself after updating.", bg=hx("bg"),
+                 fg=hx("faint"), font=("Segoe UI", 8)).pack(anchor="w", pady=(round(6 * s), 0))
+
+        row = tk.Frame(body, bg=hx("bg"))
+        row.pack(fill="x", pady=(round(12 * s), 0))
+        self._button(row, "Update now", c, primary=True,
+                     command=lambda: self._start_install(m, path)).pack(side="left")
+        for label, secs in SNOOZE_CHOICES:
+            self._button(row, label, c, command=lambda t=secs: self._snooze(m, path, t)).pack(
+                side="left", padx=(round(8 * s), 0))
+        win.bind("<Escape>", lambda e: self._snooze(m, path, CLOSE_SNOOZE))
+
+        win.update_idletasks()
+        ax, ay, aw, _ = self.anchor()
+        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+        sw = win.winfo_screenwidth()
+        x = min(max(0, ax + aw // 2 - w // 2), sw - w - round(8 * s))
+        win.geometry(f"+{x}+{max(0, ay - h - round(10 * s))}")
+        win.update_idletasks()
+        _round_corners(win, c["border"])
+
+    def _button(self, parent, text, c, command, primary=False):
+        from chart_popup import _rgb_hex
+        bg = c["tab_on"] if primary else c["track"]
+        fg = c["tab_on_fg"] if primary else c["fg"]
+        hover = c["tab_on"] if primary else c["tab_hover"]
+        b = tk.Label(parent, text=text, bg=_rgb_hex(bg), fg=_rgb_hex(fg), cursor="hand2",
+                     font=("Segoe UI Semibold" if primary else "Segoe UI", 9),
+                     padx=round(12 * self.s), pady=round(5 * self.s))
+        b.bind("<Enter>", lambda e: b.configure(bg=_rgb_hex(hover)))
+        b.bind("<Leave>", lambda e: b.configure(bg=_rgb_hex(bg)))
+        b.bind("<Button-1>", lambda e: command())
+        return b
+
+    def hide_prompt(self):
+        if self.prompt is not None:
+            try:
+                self.prompt.destroy()
+            except tk.TclError:
+                pass
+            self.prompt = None
+
+
+def _round_corners(win, border):
+    """Windows 11 rounded corners and a 1 px border in the palette's colour."""
+    try:
+        import ctypes
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+        pref = ctypes.c_int(2)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), 4)
+        r, g, b = border
+        color = ctypes.c_uint(r | (g << 8) | (b << 16))
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(color), 4)
+    except Exception:
+        pass

@@ -139,8 +139,9 @@ Installed apps (1.1.0 and later) read `https://www.mustajabsolutions.com/downloa
 
 1. downloads the installer in the background (from the same site, HTTPS only);
 2. checks its SHA-256 against `latest.json` and discards it on a mismatch;
-3. waits until no menu or chart is open, shows "Updating Forex Insight to x.y.z…", then runs the installer silently;
-4. the installer replaces the app in the same folder, keeps settings and the MT5 path, and starts the new version.
+3. waits until no menu or chart is open, then asks in a small window above the chip: **Update now**, **In 1 hour** or **Tomorrow** (closing it means in 1 hour). The choice is saved, so a restart doesn't ask again early. While an update waits, the right-click menu shows **Install update x.y.z** instead of Check for updates, and Check for updates always asks at once;
+4. on Update now it shows "Updating Forex Insight to x.y.z…" and runs the installer silently;
+5. the installer replaces the app in the same folder, keeps settings and the MT5 path, and starts the new version.
 
 A version that was installed but didn't take is not retried for 24 hours, so a bad release can't loop. Copies older than 1.1.0 have no updater; those users install 1.1.0 by hand once.
 

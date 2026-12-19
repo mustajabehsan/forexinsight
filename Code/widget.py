@@ -617,8 +617,11 @@ class TaskbarWidget:
                  toggle=lambda: self.cfg.get("news_alerts", True)),
             Item("Theme", self.set_theme, "\ue706", choices=T.MODES,
                  choice=lambda: T.mode(self.cfg)),
-            Item(f"Check for updates  (v{APP_VERSION})",
-                 lambda: self.updater.check(manual=True), ""),
+            (Item(f"Install update {self.updater.pending_version()}",
+                  self.updater.install_now, "")
+             if self.updater.pending_version() else
+             Item(f"Check for updates  (v{APP_VERSION})",
+                  lambda: self.updater.check(manual=True), "")),
             SEPARATOR,
             Item("Exit", self.quit, "", danger=True),
         ]

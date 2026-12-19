@@ -33,7 +33,7 @@ forex-insight/
 | `spikes.py` | Learns recurring high-activity minutes from 30k one-minute bars (`SpikeClock.step` loads 2,000 bars per tick) |
 | `news.py` | Forex Factory weekly JSON feed (background thread, disk cache, 30-minute refresh), plus an optional MT5 calendar export |
 | `mql5/ForexInsightCalendar.mq5` | Optional MT5 service that exports MT5's calendar to the common Files folder (a fallback only) |
-| `updater.py` | Auto-update: `latest.json` → download → SHA-256 check → silent install |
+| `updater.py` | Auto-update: `latest.json` → download → SHA-256 check → prompt (Update now / In 1 hour / Tomorrow, snooze in `cfg["update_snooze"]`) → silent install |
 | `symbols.py`, `symbol_picker.py` | Broker symbol catalogue and the Change pair window |
 | `context_menu.py` | Custom-drawn right-click menu (Item: actions, toggles and segmented `choices`) |
 | `theme.py` | Day/Night setting: `cfg["theme"]` = auto / day / night, `is_light(cfg)`, Windows mode readers |
@@ -115,8 +115,8 @@ forex-insight/
 - **Reinstall the owner's copy** after a build, so Windows search opens the new version. `build\reinstall.ps1` does all of this. By hand:
   1. Stop `ForexInsight.exe`.
   2. Run the setup with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="C:\Github Projects\forexinsight\Installed Software"` and wait only for the installer process (`$p.WaitForExit()`), not `Start-Process -Wait`. That also waits for the app the installer launches, and hangs.
-- **Release to users:** bump `APP_VERSION` in `common.py`, then run `build\publish.ps1 -Notes "..." -Server ubuntu@<ip> -Key <pem>`. It uploads the installer first and `latest.json` last. Installed apps (1.1.0 and later) update themselves silently within 6 hours. Never overwrite an installer version that `latest.json` already references; bump the version instead.
-- **Status (2026-12-19):** nothing has been uploaded yet. The owner says the server and the website download link are not set up. `Installer\latest.json` (1.1.3) is only a local file from an earlier build run. Version 1.3.1 is built and installed on this PC, but **not published**. Publishing, and any upload, needs the owner's go-ahead.
+- **Release to users:** bump `APP_VERSION` in `common.py`, then run `build\publish.ps1 -Notes "..." -Server ubuntu@<ip> -Key <pem>`. It uploads the installer first and `latest.json` last. Installed apps notice it within 6 hours; 1.4.0 and later ask the user first (1.1.0 to 1.3.x install silently). Never overwrite an installer version that `latest.json` already references; bump the version instead.
+- **Status (2026-12-19):** 1.4.0 is **published**. The server (AWS, ubuntu@54.84.118.251) serves `/var/www/downloads` at `https://(www.)mustajabsolutions.com/download/` through `/etc/nginx/snippets/forexinsight-downloads.conf`, included in the mustajabsolutions.com site config (set up by `build/server-setup.sh`). The website runs from `/var/www/Mustajab-Solutions` with pm2 (`mustajabsolutions`); its Forex Insight product page is on branch `forex-insight-download`, checked out there. The server's GitHub token is dead, so push branches to the server repo over SSH. Each further upload still needs the owner's go-ahead.
 
 ## Feature history (in order)
 
@@ -127,3 +127,4 @@ forex-insight/
 5. **Session H/L liquidity** with text tags, and the chart as a real, movable, minimizable window across monitors.
 6. **Day-open fix** (the chip's daily change is keyed on the broker's day), the build set up on this ARM PC, and the **Day / Night theme** (1.3.0).
 7. **Weekend-aware** (1.3.1): the broker offset is no longer learned from frozen weekend ticks; spikes, the chip, the chart header, the Sessions axis and the News status know when the market is closed.
+8. **Update prompt** (1.4.0): updates are offered with Update now / In 1 hour / Tomorrow instead of installing silently; the menu shows "Install update x.y.z" while one waits.
