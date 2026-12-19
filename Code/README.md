@@ -76,17 +76,37 @@ Installing needs no admin prompt (only the MT5 installer asks for one). Uninstal
   - It opens scrolled to the next release, which shows a countdown. A red "now" line separates released events from upcoming ones, and the day header stays pinned while you scroll.
   - The calendar is fetched in the background at most every 30 minutes and kept in `%APPDATA%\Forex Insight\news_cache.json`, so it still shows offline ("Offline · 9:40 AM"). Only an anonymous request is sent.
 - **News alerts on the chip:** for 5 minutes before a high-impact release for this symbol's currencies, and 2 minutes after, the percent change becomes a red countdown ("● 04:12"). This takes priority over the spike countdown. Turn it off with **High-impact news alerts** in the right-click menu.
-- **Right-click** opens the menu: Change pair, Reconnect, Dock next to tray, Account setup, Start with Windows, Spike-time alerts, High-impact news alerts, Check for updates, Exit.
+- **Day / Night theme:** **Theme: Auto · Day · Night** in the right-click menu, or the **sun/moon button** in the chart's header (top right, next to the full-screen button).
+  - **Auto** (the default) follows Windows' app mode (Settings → Personalization → Colors) and switches by itself, within a second, when Windows does.
+  - Switching takes effect at once in everything that's open: the flyout, the chart window and its title bar, the right-click menu, the Change pair window and update notices. The splash and the first-run wizard use it too.
+  - The **taskbar chip** always matches the taskbar it sits on, whatever the theme, so its text stays readable.
+- **Weekends and closed markets:** gold and forex close from Friday 5 PM to Sunday 5 PM New York time (Saturday 3 AM to Monday 3 AM Pakistan time in winter). While a symbol isn't trading:
+  - The chip shows **Closed** under the last session's change, with no spike or news countdowns.
+  - The chart header says which day the change belongs to ("−33.34 (−0.90%) Friday · closed").
+  - Spike times skip the closed hours, and the footer names the next one's day ("Spike Mon 5:00 AM").
+  - The Sessions timeline draws no spike marks on a closed day, and the News tab says the market is closed.
+
+  "Not trading" is judged from the symbol's own ticks (none for 10 minutes), so it also covers holidays and daily breaks. Crypto, which trades at weekends, keeps its weekend spikes.
+- **Right-click** opens the menu: Change pair, Reconnect, Dock next to tray, Account setup, Start with Windows, Spike-time alerts, High-impact news alerts, Theme, Check for updates, Exit.
 - **Change pair** searches everything your broker offers. "oil" finds USOIL and UKOIL, "gold" finds XAUUSD, "nas" finds USTEC.
 - Drag the chip along the taskbar to move it. It hides while a fullscreen app is in front.
 
 ## Building
 
 ```
-pip install -r Code/requirements.txt pyinstaller
+winget install Python.Python.3.11 --architecture x64
 winget install JRSoftware.InnoSetup
+python -m pip install -r Code/requirements.txt pyinstaller
 powershell -ExecutionPolicy Bypass -File Code/build/build.ps1
 ```
+
+To update the copy installed on this PC afterwards (stops the app, installs silently over it and restarts it, settings kept):
+
+```
+powershell -ExecutionPolicy Bypass -File Code/build/reinstall.ps1
+```
+
+Use the **x64** Python, even on an ARM PC: the `MetaTrader5` package only exists for x64 Windows. `build/python.ps1` finds that Python for `build.ps1` and `publish.ps1` even when it isn't on PATH; set `FOREX_INSIGHT_PYTHON` to use another one. On an ARM PC the build runs under emulation and takes several minutes.
 
 | `Code/` file | What |
 |---|---|
@@ -102,6 +122,7 @@ powershell -ExecutionPolicy Bypass -File Code/build/build.ps1
 | `chart_popup.py` | The hover candle chart, and the chart window / full screen. |
 | `session_liquidity.py` | Last Asian / London / New York session and previous-day highs and lows, and when each was swept. |
 | `context_menu.py` | The right-click menu. |
+| `theme.py` | Day / Night setting (Auto follows Windows). |
 | `spikes.py` | Learns each symbol's recurring spike minutes from 1-minute history; next-spike countdown. |
 | `symbols.py` | Broker symbol catalog: categories, labels, badges and search. |
 | `symbol_picker.py` | The Change pair window. |

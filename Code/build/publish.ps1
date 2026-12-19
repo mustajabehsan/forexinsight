@@ -21,7 +21,8 @@ $build = $PSScriptRoot
 $code = Split-Path $build -Parent
 $out = Join-Path (Split-Path $code -Parent) "Installer"
 
-$version = python -c "import sys; sys.path.insert(0, r'$code'); from common import APP_VERSION; print(APP_VERSION)"
+. "$build\python.ps1"                          # sets $python (x64 Python 3.11)
+$version = & $python -c "import sys; sys.path.insert(0, r'$code'); from common import APP_VERSION; print(APP_VERSION)"
 if ($LASTEXITCODE -or -not $version) { throw "could not read APP_VERSION" }
 
 if (-not $SkipBuild) {

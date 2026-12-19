@@ -23,6 +23,8 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
+import sessions as S
+
 HISTORY_M1 = 30000     # 1-minute candles studied (about three weeks of a 23h market)
 CHUNK = 2000           # candles fetched per step, so a first download never freezes the chip
 BASELINE = 30          # candles before a minute that set its "normal" activity
@@ -160,8 +162,12 @@ class SpikeClock:
         utc = r["time"].astype(np.int64) - key[1]
         self.spikes = find_spike_times(utc[:-1], r["tick_volume"][:-1], r["high"][:-1],
                                        r["low"][:-1], r["open"][:-1], r["close"][:-1])
-        wd = ((utc // 86400) + 3) % 7          # 1970-01-01 was a Thursday; 5 = Sat, 6 = Sun
-        self.weekends = bool(np.isin(wd, (5, 6)).mean() > 0.05)
+        # Trades at the weekend (crypto)? Count Saturday candles by the broker's
+        # own clock, which needs no UTC offset: forex/metals have none (they
+        # close Friday evening), crypto has a seventh of its candles there.
+        server = r["time"].astype(np.int64)
+        wd = ((server // 86400) + 3) % 7       # 1970-01-01 was a Thursday; 5 = Saturday
+        self.weekends = bool((wd == 5).mean() > 0.03)
 
     def reset(self):
         self.spikes, self._key, self._job = [], None, None
@@ -197,7 +203,10 @@ class SpikeClock:
                 start = (day + timedelta(days=add, minutes=s.minute)).timestamp()
                 if start - now < -LIVE_S:
                     continue
-                if not self.weekends and datetime.fromtimestamp(start, timezone.utc).weekday() >= 5:
+                # a symbol that rests at the weekend has no spike while it is
+                # closed: Friday 17:00 to Sunday 17:00 New York time (not the UTC
+                # calendar day: Sunday evening's reopen counts, Friday night doesn't)
+                if not self.weekends and not S.market_open(start):
                     continue
                 if best is None or start - now < best[1]:
                     best = (s, start - now)

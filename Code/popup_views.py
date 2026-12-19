@@ -176,6 +176,8 @@ class SessionsView(_View):
         if p.spikes and p.spikes.spikes:
             for sp in p.spikes.spikes:
                 u = day0 + (sp.minute * 60 - day0) % DAY     # its UTC minute inside this day
+                if not p.spikes.weekends and not S.market_open(u):
+                    continue                                 # no spike while the market is shut
                 _bolt(d, tx(u) - bh * 0.35, axis_y + round(8 * s), bh, c["spike"])
         if p.news:
             cur = relevant_currencies(p.feed.info)
@@ -345,6 +347,8 @@ class NewsView(_View):
             e, sec = nxt
             when = "now" if sec <= 0 else f"in {S.span(sec)}"
             return f"Next high impact: {e.currency} {e.title} {when}", c["down"] if sec < 3600 else c["fg"]
+        if not S.market_open(time.time()):
+            return "Market closed for the weekend · no releases", c["dim"]
         return f"No high-impact {'/'.join(sorted(self.currencies()))} news left today", c["dim"]
 
     # input --------------------------------------------------------------------

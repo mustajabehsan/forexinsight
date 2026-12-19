@@ -7,14 +7,15 @@ import subprocess
 import time
 import tkinter as tk
 import winreg
-from datetime import datetime
 
 import MetaTrader5 as mt5
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
 import symbols
+import theme as T
 from chart_popup import ChartPopup, server_offset
 from news import WARN_S as NEWS_WARN_S, NewsFeed, install_service, relevant_currencies
+from sessions import feed_closed
 from spikes import LIVE_S, WARN_S, SpikeClock, countdown
 from context_menu import SEPARATOR, ContextMenu, Item
 from symbol_picker import SymbolPicker, badge_image
@@ -194,14 +195,20 @@ class Mt5Feed:
                 return name
         return None
 
-    def _refresh_day_open(self):
-        today = datetime.now().date()
-        if self.day_open is not None and self.day_open_date == today:
+    def _refresh_day_open(self, server_ts):
+        # Key the cache on the broker's trading day (tick times are server
+        # time), not the PC's date: the broker's day can roll over hours
+        # before or after local midnight.
+        day = int(server_ts) // 86400
+        if self.day_open is not None and self.day_open_date == day:
             return
         rates = mt5.copy_rates_from_pos(self.symbol, mt5.TIMEFRAME_D1, 0, 1)
         if rates is not None and len(rates):
             self.day_open = float(rates[0]["open"])
-            self.day_open_date = today
+            # Right at the rollover the new daily candle may not exist yet:
+            # use yesterday's open for now, but look again on the next tick.
+            if int(rates[0]["time"]) // 86400 >= day:
+                self.day_open_date = day
 
     def read(self):
         """Return dict with bid/ask/change, or None if the feed is down."""
@@ -213,7 +220,7 @@ class Mt5Feed:
             self.connected = False
             mt5.shutdown()
             return None
-        self._refresh_day_open()
+        self._refresh_day_open(tick.time)
         info = mt5.symbol_info(self.symbol)
         change = pct = None
         if self.day_open:
@@ -242,7 +249,11 @@ def font(name, size):
 
 
 class Theme:
+    """Chip colours. These follow the taskbar under the chip, not the app's
+    Day/Night setting: dark text on a dark taskbar would be unreadable."""
+
     def __init__(self, light):
+        self.light = light
         if light:
             self.chip = (0, 0, 0, 10)
             self.chip_hover = (0, 0, 0, 22)
@@ -395,7 +406,9 @@ class TaskbarWidget:
         self.hidden = False
         self.last_key = None
 
-        self.theme = Theme(light_taskbar())
+        self.theme = Theme(light_taskbar())       # the chip: matches the taskbar
+        self.light = T.is_light(self.cfg)         # everything else: Day / Night
+        self._theme_poll = 0
         self.scale = system_scale()
         tb = taskbar_rect()
         self.height = min(tb[3] - tb[1], round(48 * self.scale))
@@ -407,7 +420,7 @@ class TaskbarWidget:
         self.label = tk.Label(self.root, bd=0, highlightthickness=0, cursor="hand2")
         self.label.pack()
 
-        self.menu = ContextMenu(self.root, self.scale, light_taskbar())
+        self.menu = ContextMenu(self.root, self.scale, self.light)
 
         self.label.bind("<Button-3>", self.show_menu)
         self.label.bind("<ButtonPress-1>", self.drag_begin)
@@ -421,9 +434,10 @@ class TaskbarWidget:
         self.news = NewsFeed()
         self._service_checked = False
         self.chart = ChartPopup(self.root, self.feed, self.cfg, self.scale,
-                                light_taskbar(), self.fmt, lambda: self.last_data,
-                                self.save_chart_tf, self.open_picker, self.spikes, self.news)
-        self.updater = Updater(self.root, self.cfg, self.scale, light_taskbar(),
+                                self.light, self.fmt, lambda: self.last_data,
+                                self.save_chart_tf, self.open_picker, self.spikes, self.news,
+                                on_theme=self.set_theme)
+        self.updater = Updater(self.root, self.cfg, self.scale, self.light,
                                self.chip_rect, self.is_busy, self.quit_for_update)
 
         self.root.update_idletasks()
@@ -507,9 +521,37 @@ class TaskbarWidget:
                                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
                 if not self.drag:
                     self.place()
+            self._theme_poll += 1
+            if self._theme_poll % 5 == 0:         # about once a second
+                self.apply_theme()
         except Exception:
             pass
         self.root.after(200, self.keep_on_top)
+
+    # Day / Night ------------------------------------------------------------
+    def set_theme(self, mode):
+        """From the menu's Theme choice or the chart's sun/moon button."""
+        self.cfg["theme"] = mode
+        save_config(self.cfg)
+        self.apply_theme()
+
+    def apply_theme(self):
+        """Re-theme every open part of the app if the Day/Night palette has
+        changed (a new setting, or Windows' app mode while on Auto)."""
+        light = T.is_light(self.cfg)
+        if light == self.light:
+            return
+        self.light = light
+        self.chart.set_theme(light)
+        self.menu.set_theme(light)
+        self.updater.light = light
+        p = self.picker
+        if p is not None and p.alive:             # rebuild it in the new colours
+            query, geom = p.query.get(), p.win.geometry()
+            p.close()
+            self.open_picker()
+            self.picker.win.geometry(geom)
+            self.picker.query.set(query)
 
     # background colour sampled from the taskbar so the chip blends in
     def sample_bg(self):
@@ -529,6 +571,9 @@ class TaskbarWidget:
                 break
         if self.bg is None:
             self.bg = (243, 243, 243) if light_taskbar() else (32, 32, 32)
+        light = T.luminance(self.bg) > 140         # the taskbar's real shade decides
+        if light != self.theme.light:
+            self.theme = Theme(light)
         return self.bg
 
     # dragging (horizontal only, stays on the taskbar) -----------------------
@@ -570,6 +615,8 @@ class TaskbarWidget:
                  toggle=lambda: self.cfg.get("spike_alerts", True)),
             Item("High-impact news alerts", self.toggle_news_alerts, "",
                  toggle=lambda: self.cfg.get("news_alerts", True)),
+            Item("Theme", self.set_theme, "\ue706", choices=T.MODES,
+                 choice=lambda: T.mode(self.cfg)),
             Item(f"Check for updates  (v{APP_VERSION})",
                  lambda: self.updater.check(manual=True), ""),
             SEPARATOR,
@@ -667,15 +714,19 @@ class TaskbarWidget:
             return {"price": "—", "price_color": t.dim, "pct": "MT5",
                     "chg": "offline", "chg_color": t.dim}
         price_color = self.flash_color if time.time() < self.flash_until else t.fg
-        stale = time.time() - d["time"] > 120   # market closed / no ticks
+        tick_utc = d["time"] - server_offset()  # tick times are broker-server time
+        stale = time.time() - tick_utc > 120    # no ticks: quiet, or closed
+        closed = feed_closed(tick_utc)          # weekend, holiday, daily break
         if d["change"] is None:
             return {"price": self.fmt(d["bid"]), "price_color": price_color,
-                    "pct": "", "chg": "", "chg_color": t.dim}
+                    "pct": "", "chg": "Closed" if closed else "", "chg_color": t.dim}
         up = d["change"] >= 0
         color = t.flat if stale else (t.up if up else t.down)
         lines = {"price": self.fmt(d["bid"]), "price_color": price_color,
                  "pct": f"{'▲' if up else '▼'} {abs(d['pct']):.2f}%",
                  "chg": self.fmt(d["change"], sign=True), "chg_color": color}
+        if closed:
+            lines.update(chg="Closed", chg_color=t.dim)   # no countdowns while shut
         if stale:
             return lines
         # high-impact news for this symbol close: the percent line becomes a red countdown
@@ -707,7 +758,7 @@ class TaskbarWidget:
         if self.picker is not None and self.picker.alive:
             self.picker._focus()
             return
-        self.picker = SymbolPicker(self.root, self.scale, light_taskbar(),
+        self.picker = SymbolPicker(self.root, self.scale, self.light,
                                    self.feed.symbol or self.cfg["symbol"],
                                    self.cfg.get("recent_symbols", []), self.change_symbol)
         entries = []
