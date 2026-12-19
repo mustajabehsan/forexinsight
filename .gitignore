@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Build output (published to mustajabsolutions.com, not tracked in git)
+Installer/*.exe
+Installed Software/
+
+# Secrets / local
+*.pem
+.env
+.DS_Store

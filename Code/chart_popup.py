@@ -1,0 +1,2253 @@
+"""Hover flyout above the taskbar chip: an interactive candle chart.
+
+Interaction (TradingView-style):
+  * mouse wheel over the chart     zoom in/out around the pointer (more/fewer candles)
+  * drag the chart                 pan back in time (and up/down once auto-scale is off)
+  * drag / wheel on the price axis stretch or squeeze candles vertically
+  * double-click the price axis    or click AUTO: back to auto-scale
+  * double-click the chart         reset zoom to the latest candles
+  * Shift + wheel                  pan
+
+The flyout is drawn with Pillow into one image (crisp candles, exact alignment).
+Static parts and rounded "pill" shapes are cached so redraws stay fast enough
+to animate zoom smoothly.
+"""
+
+import ctypes
+import ctypes.wintypes as wt
+import math
+import os
+import time
+import tkinter as tk
+from datetime import datetime, timedelta, timezone
+
+import MetaTrader5 as mt5
+import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
+from PIL import Image, ImageDraw, ImageFont, ImageWin
+
+from common import resource_path, save_config
+import session_liquidity as SL
+from spikes import WARN_S, countdown
+
+MODES = (("chart", "Chart"), ("sessions", "Sessions"), ("news", "News"))
+SESS_LABEL = "Session H/L"
+
+TIMEFRAMES = [("1m", mt5.TIMEFRAME_M1, 60), ("5m", mt5.TIMEFRAME_M5, 300),
+              ("15m", mt5.TIMEFRAME_M15, 900), ("30m", mt5.TIMEFRAME_M30, 1800),
+              ("1H", mt5.TIMEFRAME_H1, 3600), ("4H", mt5.TIMEFRAME_H4, 14400),
+              ("1D", mt5.TIMEFRAME_D1, 86400)]
+TF_CODE = {name: code for name, code, _ in TIMEFRAMES}
+TF_SECONDS = {name: sec for name, _, sec in TIMEFRAMES}
+
+HISTORY = 600            # candles loaded per timeframe
+DEFAULT_BARS = 40        # candles visible when the flyout opens
+MIN_BARS, MAX_BARS = 8, 400
+RIGHT_MARGIN = 2.0       # empty candle slots right of the live candle
+ZOOM_STEP = 0.85         # visible-bar factor per wheel notch
+SHOW_DELAY_MS = 300
+HIDE_DELAY_MS = 250      # only for crossing the gap from the chip to the flyout
+REFRESH_MS = 1000
+FRAME_MS = 15
+LIQ_PIVOT = 5            # a swing needs this many lower/higher candles on each side
+SR_PIVOT = 3             # swings that seed support/resistance zones
+SR_MIN_TESTS = 2         # a zone must have held at least this often to be drawn
+SR_PER_SIDE = 3          # nearest zones shown above and below the price
+FVG_MIN_ATR = 0.25       # a fair value gap must be at least this many ATRs tall
+FVG_FILLED = 0.1         # an FVG with less than this share left unfilled counts as filled
+DISPLACE_BODY = 0.55     # displacement candle: body is at least this share of its range
+OB_LOOKBACK = 5          # candles searched back from the displacement for the OB candle
+SWEEP_WINDOW = 5         # liquidity taken this many candles before the move = a sweep
+NEAR_LIQ_ATR = 1.0       # a resting pool this close (in ATRs) counts as nearby
+SMC_PER_SIDE = 2         # nearest OBs and FVGs shown above and below the price
+
+FONT_DIR = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+
+DARK = {
+    "bg": (32, 32, 32), "border": (58, 58, 58), "fg": (243, 243, 243),
+    "dim": (150, 150, 150), "faint": (110, 110, 110), "grid": (42, 42, 42),
+    "track": (45, 45, 45), "tab_on": (227, 179, 65), "tab_on_fg": (29, 22, 0),
+    "tab_hover": (58, 58, 58), "band": (44, 44, 44), "axis_hover": (40, 40, 40),
+    "up": (38, 194, 129), "down": (240, 83, 80), "flat": (150, 150, 150),
+    "live_line": (120, 120, 120),
+    "cross": (170, 170, 170), "cross_tag": (78, 78, 78), "cross_fg": (255, 255, 255),
+    "bsl": (72, 156, 255), "ssl": (255, 150, 64),
+    "res": (240, 83, 80), "sup": (38, 166, 154),
+    "bull_z": (0, 188, 212), "bear_z": (236, 64, 122),
+    "spike": (255, 183, 3), "spike_fg": (40, 28, 0),
+    "s_sydney": (149, 117, 205), "s_tokyo": (255, 128, 96), "s_london": (66, 165, 245),
+    "s_newyork": (76, 175, 80), "pd": (205, 205, 205),
+}
+LIGHT = {
+    "bg": (249, 249, 249), "border": (220, 220, 220), "fg": (26, 26, 26),
+    "dim": (100, 100, 100), "faint": (150, 150, 150), "grid": (236, 236, 236),
+    "track": (236, 236, 236), "tab_on": (227, 179, 65), "tab_on_fg": (29, 22, 0),
+    "tab_hover": (222, 222, 222), "band": (238, 238, 238), "axis_hover": (240, 240, 240),
+    "up": (8, 153, 97), "down": (214, 54, 56), "flat": (120, 120, 120),
+    "live_line": (150, 150, 150),
+    "cross": (120, 120, 120), "cross_tag": (60, 60, 60), "cross_fg": (255, 255, 255),
+    "bsl": (28, 115, 220), "ssl": (214, 108, 20),
+    "res": (214, 54, 56), "sup": (0, 137, 123),
+    "bull_z": (0, 151, 167), "bear_z": (194, 24, 91),
+    "spike": (204, 132, 0), "spike_fg": (255, 255, 255),
+    "s_sydney": (126, 87, 194), "s_tokyo": (230, 92, 60), "s_london": (30, 120, 210),
+    "s_newyork": (56, 142, 60), "pd": (80, 80, 80),
+}
+
+
+class FastDraw(ImageDraw.ImageDraw):
+    """ImageDraw that keeps rendered text: a label drawn again (axis prices,
+    times, tags, every frame while panning) is pasted from a cached
+    anti-aliased mask instead of going through FreeType again."""
+
+    _cache = {}
+
+    def text(self, xy, text, fill=None, font=None, anchor=None, *args, **kwargs):
+        if args or kwargs or font is None or not isinstance(text, str) or "\n" in text:
+            return super().text(xy, text, fill, font, anchor, *args, **kwargs)
+        key = (text, id(font), anchor)
+        hit = self._cache.get(key)
+        if hit is None:
+            x0, y0, x1, y1 = font.getbbox(text, anchor=anchor)
+            mask = Image.new("L", (max(1, x1 - x0), max(1, y1 - y0)), 0)
+            ImageDraw.Draw(mask).text((-x0, -y0), text, fill=255, font=font, anchor=anchor)
+            if len(self._cache) > 4000:
+                self._cache.clear()
+            hit = self._cache[key] = (mask, x0, y0)
+        mask, x0, y0 = hit
+        x, y = int(xy[0]), int(xy[1])
+        self._image.paste(fill, (x + x0, y + y0, x + x0 + mask.width, y + y0 + mask.height), mask)
+
+
+# A private user32 handle with exact prototypes, so they don't change the
+# shared ctypes.windll.user32 the chip's code uses with its own argument types.
+_U32 = ctypes.WinDLL("user32")
+_U32.GetWindowLongW.argtypes = (wt.HWND, ctypes.c_int)
+_U32.GetWindowLongW.restype = ctypes.c_long
+_U32.SetWindowLongW.argtypes = (wt.HWND, ctypes.c_int, ctypes.c_long)
+_U32.SetWindowPos.argtypes = (wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
+                              ctypes.c_int, ctypes.c_int, ctypes.c_uint)
+
+
+def _font(name, size):
+    try:
+        return ImageFont.truetype(os.path.join(FONT_DIR, name), size)
+    except OSError:
+        return ImageFont.load_default()
+
+
+def _rgb_hex(c):
+    return "#%02x%02x%02x" % c[:3]
+
+
+def nice_step(span, ticks):
+    raw = span / max(ticks, 1)
+    if raw <= 0:
+        return 1.0
+    mag = 10 ** math.floor(math.log10(raw))
+    for m in (1, 2, 2.5, 5, 10):
+        if raw <= m * mag:
+            return m * mag
+    return 10 * mag
+
+
+def step_decimals(step):
+    dec = 0
+    while dec < 6 and abs(step * 10 ** dec - round(step * 10 ** dec)) > 1e-9:
+        dec += 1
+    return dec
+
+
+PKT = timezone(timedelta(hours=5), "PKT")   # Pakistan, no DST
+PKT_SECONDS = 5 * 3600
+
+# MT5 timestamps are broker server time expressed as epoch seconds, so the
+# broker's UTC offset has to be removed before converting to Pakistan time.
+# It's learned from live ticks (see ChartPopup.learn_offset); GMT+2 is the
+# most common broker setting and serves until then.
+_server_offset = 2 * 3600
+
+
+def _mix(a, b, t):
+    """Colour a blended toward b by t (0-1); the plot layer has no alpha."""
+    return tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+
+
+def liquidity_levels(highs, lows, k=LIQ_PIVOT):
+    """Resting liquidity at confirmed swing highs (buy-side) and lows (sell-side).
+
+    Returns [(kind, start, level, swept_at)]: kind "bsl" or "ssl", start the
+    swing candle, swept_at the first later candle that trades through the level,
+    or None while the liquidity is still resting there.
+    """
+    out = []
+    for kind, vals, sign in (("bsl", highs, 1.0), ("ssl", lows, -1.0)):
+        v = np.asarray(vals, dtype=float) * sign      # lows become "highs" when negated
+        for i in _swings(v, k):
+            through = np.flatnonzero(v[i + 1:] > v[i])
+            swept = int(i + 1 + through[0]) if len(through) else None
+            out.append((kind, int(i), float(v[i] * sign), swept))
+    return out
+
+
+def _swings(v, k):
+    """Indices that are the highest of the k candles either side (first of a tie)."""
+    n = len(v)
+    if n < 2 * k + 1:
+        return np.array([], dtype=int)
+    around = sliding_window_view(v, 2 * k + 1).max(axis=1)
+    left = sliding_window_view(v, k).max(axis=1)
+    idx = np.arange(k, n - k)
+    return idx[(v[k:n - k] >= around) & (v[k:n - k] > left[:n - 2 * k])]
+
+
+def sr_zones(highs, lows, closes, k=SR_PIVOT):
+    """Support/resistance zones from closed candles.
+
+    Swing highs and lows are grouped into zones about half an average candle
+    range tall (wider on higher timeframes). Each zone is then replayed through
+    the candles: every separate visit that closes back on the side it came
+    from is a test (a rejection); one that closes through is a break.
+
+    Returns [(lo, hi, tests)] where tests lists the candle index of each
+    rejection, at the extreme that touched the zone.
+    """
+    highs, lows, closes = (np.asarray(a, dtype=float) for a in (highs, lows, closes))
+    n = len(closes)
+    if n < 30:
+        return []
+    tr = np.maximum(highs[1:], closes[:-1]) - np.minimum(lows[1:], closes[:-1])
+    width = float(np.mean(tr[-200:])) * 0.6
+    if width <= 0:
+        return []
+    pts = np.concatenate([highs[_swings(highs, k)], lows[_swings(-lows, k)]])
+    pts.sort()
+
+    zones, start = [], 0
+    for i in range(1, len(pts) + 1):          # greedy: a zone spans at most one width
+        if i == len(pts) or pts[i] - pts[start] > width:
+            group = pts[start:i]
+            if len(group) >= 2:
+                mid = float(group.mean())
+                zones.append((min(group[0], mid - width / 2), max(group[-1], mid + width / 2)))
+            start = i
+
+    out = []
+    for lo, hi in zones:
+        mid = (lo + hi) / 2
+        inside_ = np.flatnonzero((highs >= lo) & (lows <= hi))
+        if len(inside_) == 0:
+            continue
+        # visits: runs of candles in the zone, merged across gaps of < 3 candles
+        cuts = np.flatnonzero(np.diff(inside_) > 3)
+        tests = []
+        for a, b in zip(np.r_[inside_[0], inside_[cuts + 1]], np.r_[inside_[cuts], inside_[-1]]):
+            if a == 0 or b + 1 >= n:
+                continue                       # no candle before, or the visit isn't over
+            came_above = closes[a - 1] > mid
+            left_above = closes[b + 1] > mid
+            if came_above != left_above:
+                continue                       # closed through: a break, not a test
+            seg = slice(a, b + 1)
+            tests.append(int(a + (np.argmin(lows[seg]) if came_above else np.argmax(highs[seg]))))
+        out.append((float(lo), float(hi), tests))
+
+    # Neighbouring zones in a choppy range would stack into one thick band:
+    # keep the most-tested zone and drop any within one zone height of it.
+    kept = []
+    for z in sorted(out, key=lambda z: -len(z[2])):
+        if all(z[1] + width < k_[0] or z[0] - width > k_[1] for k_ in kept):
+            kept.append(z)
+    return kept
+
+
+def _atr(highs, lows, closes, n=200):
+    """Average true range of the last n candles (0 without enough data)."""
+    if len(closes) < 2:
+        return 0.0
+    tr = np.maximum(highs[1:], closes[:-1]) - np.minimum(lows[1:], closes[:-1])
+    return float(np.mean(tr[-n:]))
+
+
+def smc_zones(opens, highs, lows, closes, k=LIQ_PIVOT):
+    """Fair value gaps and order blocks that sit at liquidity (closed candles).
+
+    The ICT sequence: liquidity is taken (or rests nearby), price displaces
+    away with a strong candle that leaves a three-candle gap (FVG), and the
+    last opposite candle before that move is the order block (OB). The move
+    must also close beyond the last swing on its side (a break of structure).
+
+      FVG  bullish when low[i+1] > high[i-1] (bearish mirrored), at least
+           FVG_MIN_ATR tall, with a displacement middle candle. The zone is
+           the whole gap; later wicks fill part of it (open_lo..open_hi is
+           what is still unfilled) and once (nearly) filled it is gone.
+      OB   the last down candle (bullish) / up candle (bearish) in the
+           OB_LOOKBACK candles before the displacement. A close beyond its
+           far side invalidates it.
+
+    Only zones with liquidity confluence are returned:
+      "sweep"  the opposite pool (SSL under a bullish zone, BSL over a bearish
+               one) was traded through in the SWEEP_WINDOW candles before
+               the move started: a stop hunt, then displacement.
+      "near"   a resting (untaken) pool lies within NEAR_LIQ_ATR of the zone.
+
+    Returns dicts: kind ("ob"/"fvg"), side ("bull"/"bear"), start (candle
+    index), lo, hi (the full gap for an FVG), touched (price came back
+    into it), conf ("sweep"/"near"), liq ("bsl"/"ssl"), liq_level.
+    """
+    o, h, l, c = (np.asarray(a, dtype=float) for a in (opens, highs, lows, closes))
+    n = len(c)
+    if n < 30:
+        return []
+    atr = _atr(h, l, c)
+    if atr <= 0:
+        return []
+    liq = liquidity_levels(h, l, k)
+    swing_hi, swing_lo = _swings(h, SR_PIVOT), _swings(-l, SR_PIVOT)
+    rng = h - l
+    body = np.abs(c - o)
+
+    def confluence(side, lo, hi, first):
+        want = "ssl" if side == "bull" else "bsl"
+        # stop hunt just before the move: strongest
+        for kind, s_, level, swept in liq:
+            if kind == want and swept is not None and first - SWEEP_WINDOW <= swept <= first + 1:
+                return "sweep", kind, level
+        # resting pool close by (inducement below/above, or the next target)
+        best = None
+        for kind, s_, level, swept in liq:
+            if swept is not None:
+                continue
+            dist = max(0.0, level - hi, lo - level)
+            if dist <= NEAR_LIQ_ATR * atr and (best is None or dist < best[0]):
+                best = (dist, kind, level)
+        return ("near", best[1], best[2]) if best else None
+
+    def last_swing(swings, before):
+        """Most recent swing confirmed before candle `before` (needs SR_PIVOT after it)."""
+        ok = swings[swings + SR_PIVOT < before]
+        return int(ok[-1]) if len(ok) else None
+
+    out, seen_ob = [], set()
+    for i in range(1, n - 1):
+        if rng[i] <= 0 or body[i] < DISPLACE_BODY * rng[i]:
+            continue
+        if c[i] > o[i] and l[i + 1] > h[i - 1]:
+            side, lo, hi = "bull", float(h[i - 1]), float(l[i + 1])
+        elif c[i] < o[i] and h[i + 1] < l[i - 1]:
+            side, lo, hi = "bear", float(h[i + 1]), float(l[i - 1])
+        else:
+            continue
+        if hi - lo < FVG_MIN_ATR * atr:
+            continue
+        bull = side == "bull"
+
+        # FVG: the zone is always the full three-candle gap; later wicks only
+        # mark how much of it is filled (f_lo..f_hi is the part still open)
+        later = slice(i + 2, n)
+        if i + 2 < n:
+            if bull:
+                reach = float(l[later].min())
+                filled, touched, top = reach <= lo, reach < hi, min(hi, reach)
+                f_lo, f_hi = lo, top
+            else:
+                reach = float(h[later].max())
+                filled, touched = reach >= hi, reach > lo
+                f_lo, f_hi = max(lo, reach), hi
+        else:
+            filled, touched, f_lo, f_hi = False, False, lo, hi
+        filled = filled or f_hi - f_lo < FVG_FILLED * (hi - lo)   # a sliver left: filled
+        if not filled:
+            conf = confluence(side, lo, hi, i - 1)
+            if conf:
+                out.append(dict(kind="fvg", side=side, start=i - 1, lo=lo, hi=hi,
+                                open_lo=f_lo, open_hi=f_hi, touched=touched, conf=conf[0],
+                                liq=conf[1], liq_level=conf[2]))
+
+        # OB: last opposite candle before the displacement, if structure broke
+        ob = None
+        for j in range(i - 1, max(-1, i - 1 - OB_LOOKBACK), -1):
+            if (c[j] < o[j]) if bull else (c[j] > o[j]):
+                ob = j
+                break
+        if ob is None or ob in seen_ob:
+            continue
+        sw = last_swing(swing_hi if bull else swing_lo, ob)
+        leg = c[i:min(n, i + 4)]
+        if sw is None or not (leg.max() > h[sw] if bull else leg.min() < l[sw]):
+            continue
+        seen_ob.add(ob)
+        o_lo, o_hi = float(l[ob]), float(h[ob])
+        after = slice(i + 1, n)
+        if bull:
+            if i + 1 < n and (c[after] < o_lo).any():
+                continue                       # closed through: now a breaker, not an OB
+            touched = i + 2 < n and bool((l[i + 2:] <= o_hi).any())
+        else:
+            if i + 1 < n and (c[after] > o_hi).any():
+                continue
+            touched = i + 2 < n and bool((h[i + 2:] >= o_lo).any())
+        conf = confluence(side, o_lo, o_hi, ob)
+        if conf:
+            out.append(dict(kind="ob", side=side, start=ob, lo=o_lo, hi=o_hi,
+                            touched=touched, conf=conf[0], liq=conf[1], liq_level=conf[2]))
+    return out
+
+
+def pick_smc(zones, price, per_side=SMC_PER_SIDE):
+    """The zones worth drawing: per kind, the nearest few above and below the
+    price plus the one the price is inside."""
+    keep = []
+    for kind in ("ob", "fvg"):
+        zs = [z for z in zones if z["kind"] == kind]
+        above = sorted((z for z in zs if z["lo"] > price), key=lambda z: z["lo"])
+        below = sorted((z for z in zs if z["hi"] < price), key=lambda z: -z["hi"])
+        keep += above[:per_side] + below[:per_side]
+        keep += [z for z in zs if z["lo"] <= price <= z["hi"]][:1]
+    return keep
+
+
+def _fit_text(font, text, width):
+    """Text cut with an ellipsis to fit a width."""
+    if font.getlength(text) <= width:
+        return text
+    while text and font.getlength(text + "…") > width:
+        text = text[:-1]
+    return text + "…"
+
+
+def server_offset():
+    """Broker server time minus UTC, in seconds (learned from live ticks)."""
+    return _server_offset
+
+
+def _bolt(d, x, cy, h, color):
+    """Small lightning-bolt glyph, left edge at x, centred on cy, h tall."""
+    pts = ((0.62, 0), (0.08, 0.56), (0.42, 0.56), (0.28, 1), (0.86, 0.40), (0.50, 0.40),
+           (0.70, 0))
+    w = h * 0.7
+    d.polygon([(x + px * w, cy - h / 2 + py * h) for px, py in pts], fill=color)
+
+
+def server_time(ts):
+    """Pakistan local time of an MT5 server timestamp."""
+    return datetime.fromtimestamp(int(ts) - _server_offset, PKT)
+
+
+def pk_shift():
+    """Seconds to add to a server timestamp to get Pakistan wall-clock seconds."""
+    return PKT_SECONDS - _server_offset
+
+
+def clock(dt):
+    """12-hour time like '3:05 PM'."""
+    return f"{dt.hour % 12 or 12}:{dt.minute:02d} {'AM' if dt.hour < 12 else 'PM'}"
+
+
+def inside(rect, x, y):
+    return rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3]
+
+
+class View:
+    """What part of the history is on screen, for one timeframe."""
+
+    def __init__(self):
+        self.count = float(DEFAULT_BARS)      # visible candles (float while animating)
+        self.end_off = RIGHT_MARGIN           # right edge, in bars, relative to the live end
+        self.target_count = self.count
+        self.target_end_off = self.end_off
+        self.auto = True                      # auto-fit price scale to visible candles
+        self.lo = self.hi = None              # fixed price range when auto is off
+
+    def go_manual(self, rng):
+        if self.auto:
+            self.auto = False
+            self.lo, self.hi = rng
+
+
+class ChartPopup:
+    def __init__(self, root, feed, cfg, scale, light, fmt, get_tick, on_tf_change,
+                 on_change_pair, spikes=None, news=None):
+        self.root = root
+        self.news = news                  # NewsFeed: the week's economic calendar
+        mode = cfg.get("popup_view", "chart")
+        self.mode = mode if mode in dict(MODES) else "chart"
+        self.hover_mode = None
+        self.spikes = spikes              # SpikeClock: recurring high-activity minutes
+        self.spike_on = bool(cfg.get("chart_spikes", True))
+        self.spike_rect = (0, 0, 0, 0)    # footer countdown pill; click toggles the markers
+        self.hover_spike = False
+        self.on_change_pair = on_change_pair
+        self.symbol_rect = (0, 0, 0, 0)       # clickable header title ("XAU/USD ⌄")
+        self.hover_symbol = False
+        self.feed = feed
+        self.cfg = cfg
+        self.s = scale
+        self.c = LIGHT if light else DARK
+        self.fmt = fmt                  # price formatter shared with the chip
+        self.get_tick = get_tick        # latest tick dict from the chip loop
+        self.on_tf_change = on_tf_change
+        self.win = None
+        self.show_job = self.hide_job = self.refresh_job = self.anim_job = None
+        self.frame_job = None
+        self._anim_t = None
+        self._dib = None
+        self.rates = None
+        self.views = {}
+        tf = cfg.get("chart_tf", "5m")
+        self.tf = tf if tf in TF_CODE else "5m"
+        global _server_offset
+        if isinstance(cfg.get("server_utc_offset"), int):
+            _server_offset = cfg["server_utc_offset"]
+        self._last_tick_time = None
+        self.liq_on = bool(cfg.get("chart_liquidity", False))
+        self.hover_liq = False
+        self.sess_on = bool(cfg.get("chart_session_liq", True))   # session highs/lows
+        self.hover_sess = False
+        self._sess_key = None
+        self._sess = []
+        self._liq_key = self._liq = None
+        self.sr_on = bool(cfg.get("chart_sr", False))
+        self.hover_sr = False
+        self._sr_key = self._sr = None
+        self.smc_on = bool(cfg.get("chart_smc", False))
+        self.hover_smc = self.hover_spike = False
+        self._smc_key = self._smc = None
+
+        self.hover_tab = None
+        self.hover_axis = False
+        self.pointer = None             # (x, y) inside the flyout, or None
+        self.drag = None
+        self._base_key = None
+        self._pills = {}
+        self._masks = {}
+
+        s = scale
+        # "compact" hover flyout, "window" (a normal, movable window) or
+        # "full" (that window in full screen). The window stays open until
+        # closed instead of hiding when the pointer leaves.
+        self.state = "compact"
+        self._was_zoomed = True
+        self._normal_geom = None
+        self._fs_busy = False
+        self.hover_win = None
+        self.win_rects = []
+        self.compact_size = (round(512 * s), round(398 * s))
+
+        self.f_sym = _font("seguisb.ttf", round(13 * s))
+        self.f_sub = _font("segoeui.ttf", round(10 * s))
+        self.f_price = _font("seguisb.ttf", round(18 * s))
+        self.f_chg = _font("seguisb.ttf", round(10 * s))
+        self.f_tab = _font("seguisb.ttf", round(10 * s))
+        self.f_axis = _font("segoeui.ttf", round(9 * s))
+        self.f_tag = _font("seguisb.ttf", round(9 * s))
+        self.f_small = _font("seguisb.ttf", round(7.5 * s))
+        self.f_cd = _font("segoeui.ttf", round(8.5 * s))
+        self.f_ohlc_k = _font("segoeui.ttf", round(9.5 * s))
+        self.f_ohlc_v = _font("seguisb.ttf", round(9.5 * s))
+        from popup_views import NewsView, SessionsView
+        self.panes = {"sessions": SessionsView(self), "news": NewsView(self)}
+        self._layout(*self.compact_size)
+
+    @property
+    def expanded(self):
+        return self.state != "compact"
+
+    def _layout(self, W, H):
+        """Place every control for a W x H window. The header and the
+        controls keep their size; the chart and the panes take the rest."""
+        s = self.s
+        self.W, self.H = W, H
+        p = self.pad = round(16 * s)
+        self.mode_y = round(64 * s)               # Chart / Sessions / News switcher
+        self.tabs_y, self.tab_h = round(98 * s), round(26 * s)
+        self.axis_w = round(68 * s)
+        self.chart = (p, round(136 * s), W - p - self.axis_w, H - round(72 * s))
+        self.axis = (self.chart[2], self.chart[1], W, self.chart[3])
+        self.time_y = H - round(64 * s)
+        self.sep_y = H - round(42 * s)
+        self.footer_y = H - round(21 * s)
+        self.auto_rect = (self.chart[2] + round(10 * s), self.time_y - round(2 * s),
+                          W - p, self.time_y + round(15 * s))
+        self._base_key = None
+
+        # window buttons, top right. The flyout: full screen + open as a window.
+        # As a window Windows' own title bar has minimize/maximize/close, so
+        # only full screen; full screen (no title bar) adds close.
+        keys = {"compact": ["full", "max"], "window": ["full"],
+                "full": ["full", "close"]}[self.state]
+        bw, bh, gap = round(28 * s), round(24 * s), round(2 * s)
+        x1, y0 = W - p + round(6 * s), round(10 * s)
+        self.win_rects = []
+        for key in reversed(keys):
+            self.win_rects.insert(0, (key, (x1 - bw, y0, x1, y0 + bh)))
+            x1 -= bw + gap
+        self.price_x = x1 - round(8 * s)          # header price sits left of the buttons
+
+        seg_w, gap = round(36 * s), round(2 * s)
+        self.tab_rects = []
+        for i, (name, _, _) in enumerate(TIMEFRAMES):
+            x0 = p + gap + i * seg_w
+            self.tab_rects.append((name, (x0, self.tabs_y + gap, x0 + seg_w,
+                                          self.tabs_y + self.tab_h - gap)))
+        self.tab_track = (p, self.tabs_y, p + len(TIMEFRAMES) * seg_w + gap * 2,
+                          self.tabs_y + self.tab_h)
+        # overlay toggles, laid out right to left and sized to their labels
+        x1 = self.W - p
+        rects = []
+        for text in ("Liquidity", "OB · FVG", "S/R"):
+            w = round(32 * s + self.f_tab.getlength(text))
+            rects.append((x1 - w, self.tabs_y, x1, self.tabs_y + self.tab_h))
+            x1 -= w + round(6 * s)
+        self.liq_rect, self.smc_rect, self.sr_rect = rects
+        # session highs/lows toggle: right end of the view-switcher row
+        w = round(32 * s + self.f_tab.getlength(SESS_LABEL))
+        self.sess_rect = (W - p - w, self.mode_y, W - p, self.mode_y + self.tab_h)
+        # view switcher, sized to its labels
+        gap, x = round(2 * s), p + round(2 * s)
+        self.mode_rects = []
+        for key, label in MODES:
+            w = round(self.f_tab.getlength(label) + 30 * s)
+            self.mode_rects.append((key, (x, self.mode_y + gap, x + w,
+                                          self.mode_y + self.tab_h - gap)))
+            x += w
+        self.mode_track = (p, self.mode_y, x + gap, self.mode_y + self.tab_h)
+
+    def offset(self):
+        """Broker server time minus UTC, in seconds."""
+        return _server_offset
+
+    def set_mode(self, mode):
+        if mode == self.mode:
+            return
+        self.mode = mode
+        self.cfg["popup_view"] = mode
+        save_config(self.cfg)
+        self.drag = None
+        if mode in self.panes:
+            self.panes[mode].entered()
+        if self.win is not None and self.label.cget("cursor"):
+            self.label.config(cursor="")
+        self._redraw()
+
+    @property
+    def view(self):
+        if self.tf not in self.views:
+            v = self.views[self.tf] = View()
+            v.count = v.target_count = min(self.default_bars(), MAX_BARS)
+        return self.views[self.tf]
+
+    # visibility -------------------------------------------------------------
+    @property
+    def visible(self):
+        return self.win is not None
+
+    def request_show(self, anchor):
+        """anchor: (x, y, w, h) of the chip on screen."""
+        self.cancel_hide()
+        self.anchor = anchor
+        if self.win is None and self.show_job is None:
+            self.show_job = self.root.after(SHOW_DELAY_MS, self._show)
+
+    def request_hide(self):
+        if self.show_job:
+            self.root.after_cancel(self.show_job)
+            self.show_job = None
+        if (self.win is not None and self.hide_job is None and self.drag is None
+                and not self.expanded):
+            self.hide_job = self.root.after(HIDE_DELAY_MS, self.hide)
+
+    def cancel_hide(self):
+        if self.hide_job:
+            self.root.after_cancel(self.hide_job)
+            self.hide_job = None
+
+    def hide(self):
+        for job in (self.show_job, self.hide_job, self.refresh_job, self.anim_job,
+                    self.frame_job):
+            if job:
+                self.root.after_cancel(job)
+        self.show_job = self.hide_job = self.refresh_job = self.anim_job = None
+        self.frame_job = None
+        if self.win is not None:
+            self._remember_window()
+            self.win.destroy()
+            self.win = None
+        self._dib = None
+        self.pointer = self.drag = self.hover_tab = self.hover_mode = self.hover_win = None
+        self.hover_axis = self.hover_symbol = self.hover_liq = self.hover_sr = False
+        self.hover_sess = False
+        self.hover_smc = self.hover_spike = False
+        if self.expanded:                 # next hover opens the normal flyout again
+            self._resize_views(self.compact_size[0])
+            self.state = "compact"
+            self._layout(*self.compact_size)
+
+    # window size --------------------------------------------------------------
+    def _monitor(self, hwnd=None):
+        """(monitor rect, work-area rect) of the screen the chip is on, or of
+        the screen a window is on."""
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT),
+                        ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+
+        user32 = ctypes.windll.user32
+        ax, ay, aw, ah = self.anchor
+        user32.MonitorFromPoint.restype = wt.HMONITOR
+        user32.MonitorFromPoint.argtypes = (wt.POINT, wt.DWORD)
+        if hwnd is not None:
+            user32.MonitorFromWindow.restype = wt.HMONITOR
+            user32.MonitorFromWindow.argtypes = (wt.HWND, wt.DWORD)
+            hmon = user32.MonitorFromWindow(hwnd, 2)                            # NEAREST
+        else:
+            hmon = user32.MonitorFromPoint(wt.POINT(ax + aw // 2, ay + ah // 2), 2)
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        if hmon and user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            m, w = mi.rcMonitor, mi.rcWork
+            return (m.left, m.top, m.right, m.bottom), (w.left, w.top, w.right, w.bottom)
+        sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+        return (0, 0, sw, sh), (0, 0, sw, sh)
+
+    def _resize_views(self, new_w):
+        """Keep candles the same width when the chart gets wider or narrower:
+        show proportionally more (or fewer) of them."""
+        old_cw = self.chart[2] - self.chart[0]
+        new_cw = new_w - self.pad - self.axis_w - self.pad
+        if old_cw <= 0 or new_cw <= 0:
+            return
+        f = new_cw / old_cw
+        for v in self.views.values():
+            v.count = min(max(v.count * f, MIN_BARS), MAX_BARS)
+            v.target_count = min(max(v.target_count * f, MIN_BARS), MAX_BARS)
+
+    def default_bars(self):
+        cw0 = self.compact_size[0] - self.pad * 2 - self.axis_w
+        return DEFAULT_BARS * (self.chart[2] - self.chart[0]) / cw0
+
+    # The flyout ("compact") is a borderless popup tied to the chip. "window"
+    # turns it into an ordinary Windows window: title bar, taskbar button,
+    # minimize / maximize / close, resizable, Aero Snap, and it can be dragged
+    # to another monitor. "full" is that window in full screen (F11).
+    def set_state(self, state):
+        if self.win is None or state == self.state:
+            return
+        if state == "compact":
+            self.hide()
+        elif state == "window":
+            if self.state == "full":
+                self._set_fullscreen(False)
+            else:
+                self._open_window()
+        elif state == "full":
+            if self.state == "compact":
+                self._open_window()
+            self._set_fullscreen(True)
+
+    def toggle_max(self):
+        """Flyout's maximize button: open the chart as a window."""
+        if self.state == "compact":
+            self.set_state("window")
+
+    def toggle_full(self):
+        self.set_state("window" if self.state == "full" else "full")
+
+    def _on_escape(self, _e=None):
+        if self.state == "full":
+            self.set_state("window")
+
+    def _toggle_zoom(self):
+        """Double-click on the header, like on a title bar."""
+        if self.state == "window":
+            self.win.state("normal" if self.win.state() == "zoomed" else "zoomed")
+        elif self.state == "compact":
+            self.set_state("window")
+
+    # building the windows -----------------------------------------------------
+    def _new_surface(self, win):
+        """The drawing surface plus all mouse/keyboard bindings."""
+        # A plain surface: frames are copied onto it with GDI (see _blit),
+        # not through a Tk photo image, which costs ~25 ms per full-screen frame.
+        # bg="": Tk never paints this frame. With a colour it repaints it on
+        # every cursor change (move, click), wiping the chart for a moment.
+        self.label = tk.Frame(win, bd=0, highlightthickness=0, width=self.W,
+                              height=self.H, bg="")
+        self.label.pack(fill="both", expand=True)
+        self._dib = None
+        lb = self.label.bind
+        # Tk repaints the frame's background at idle after an expose; put
+        # the chart back on top of it right after.
+        lb("<Expose>", lambda e: self.win is not None and self.root.after_idle(self._blit))
+        lb("<Enter>", lambda e: self.cancel_hide())
+        lb("<Leave>", self._on_leave)
+        lb("<Motion>", self._on_motion)
+        lb("<ButtonPress-1>", self._on_press)
+        lb("<B1-Motion>", self._on_drag)
+        lb("<ButtonRelease-1>", self._on_release)
+        lb("<Double-Button-1>", self._on_double)
+        lb("<MouseWheel>", self._on_wheel)
+        lb("<Shift-MouseWheel>", self._on_shift_wheel)
+        win.bind("<F11>", lambda e: self.toggle_full())
+        win.bind("<Escape>", self._on_escape)
+
+    def _show(self):
+        self.show_job = None
+        self.state = "compact"
+        self.win = tk.Toplevel(self.root)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.configure(bg=_rgb_hex(self.c["bg"]))
+        self._new_surface(self.win)
+        self._place()
+        self._style_window()
+        self._refresh()
+
+    def _open_window(self):
+        """Replace the flyout with a normal window, on the chip's monitor the
+        first time and where it was left after that."""
+        for job in (self.hide_job, self.anim_job, self.frame_job):
+            if job:
+                self.root.after_cancel(job)
+        self.hide_job = self.anim_job = self.frame_job = None
+        old = self.win
+        self.drag = None
+        self.state = "window"
+        self._layout(self.W, self.H)              # window buttons for this state
+        win = self.win = tk.Toplevel(self.root)
+        win.withdraw()
+        win.title(self._title())
+        try:
+            win.iconbitmap(resource_path("icon.ico"))
+        except tk.TclError:
+            pass
+        win.configure(bg=_rgb_hex(self.c["bg"]))
+        win.minsize(*self.compact_size)
+        win.protocol("WM_DELETE_WINDOW", self.hide)
+        self._new_surface(win)
+        win.bind("<Configure>", self._on_move)
+        self.label.bind("<Configure>", self._on_resize)
+        win.bind("<FocusIn>", lambda e: self._redraw())
+        if old is not None:
+            old.destroy()
+
+        saved = self.cfg.get("chart_window") or {}
+        geom = saved.get("geom")
+        if not (isinstance(geom, str) and self._geometry_visible(geom)):
+            _, work = self._monitor()
+            w = round((work[2] - work[0]) * 0.8)
+            h = round((work[3] - work[1]) * 0.8)
+            geom = f"{w}x{h}+{work[0] + (work[2] - work[0] - w) // 2}+" \
+                   f"{work[1] + (work[3] - work[1] - h) // 2}"
+        self._normal_geom = geom
+        win.geometry(geom)
+        win.attributes("-alpha", 0.0)             # style the title bar before it is seen
+        win.deiconify()
+        win.update_idletasks()
+        self._style_app_window()
+        if saved.get("zoomed", True):
+            win.state("zoomed")
+        win.attributes("-alpha", 1.0)
+        win.lift()
+        win.focus_force()
+        self._redraw()
+
+    def _set_fullscreen(self, on):
+        """Full screen on the monitor the window is on (Tk's own -fullscreen
+        always uses the primary monitor): drop the frame and cover the
+        monitor, the way browsers do; the taskbar button stays."""
+        if self.win is None:
+            return
+        user32 = _U32                              # own prototypes; see _U32
+        hwnd = self._hwnd()
+        FRAME = 0x00C00000 | 0x00040000            # WS_CAPTION | WS_THICKFRAME
+        SWP = 0x0020 | 0x0004 | 0x0040             # FRAMECHANGED | NOZORDER | SHOWWINDOW
+        self._fs_busy = True
+        try:
+            if on:
+                self._was_zoomed = self.win.state() == "zoomed"
+                if self._was_zoomed:
+                    self.win.state("normal")
+                    self.win.update_idletasks()
+                mon = self._monitor(hwnd)[0]
+                self._fs_style = user32.GetWindowLongW(hwnd, -16)
+                user32.SetWindowLongW(hwnd, -16, self._fs_style & ~FRAME)
+                user32.SetWindowPos(hwnd, None, mon[0], mon[1], mon[2] - mon[0],
+                                    mon[3] - mon[1], SWP)
+                self.state = "full"
+            else:
+                user32.SetWindowLongW(hwnd, -16, getattr(self, "_fs_style", 0) or
+                                      (user32.GetWindowLongW(hwnd, -16) | FRAME))
+                self.state = "window"
+                user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP | 0x0001 | 0x0002)
+                self.win.geometry(self._normal_geom)   # back where it was, then
+                self.win.update_idletasks()            # re-maximize from there
+                if self._was_zoomed:
+                    self.win.state("zoomed")
+            self.win.update_idletasks()
+        finally:
+            self._fs_busy = False
+        self._layout(self.W, self.H)
+        self.win.focus_force()
+        self._redraw()
+
+    def _title(self):
+        return f"{self.cfg.get('label') or 'Chart'} · Forex Insight"
+
+    def _geometry_visible(self, geom):
+        """Whether a saved 'WxH+X+Y' still lands on a connected monitor."""
+        try:
+            size, x, y = geom.replace("+", " ").replace("-", " -").split()[:3]
+            w, h = (int(v) for v in size.split("x"))
+            x, y = int(x), int(y)
+        except ValueError:
+            return False
+        user32 = ctypes.windll.user32
+        user32.MonitorFromPoint.restype = wt.HMONITOR
+        user32.MonitorFromPoint.argtypes = (wt.POINT, wt.DWORD)
+        return bool(user32.MonitorFromPoint(wt.POINT(x + w // 2, y + 20), 0))  # NULL if none
+
+    def _remember_window(self):
+        if self.state == "compact" or self.win is None:
+            return
+        try:
+            zoomed = self.win.state() == "zoomed" or (self.state == "full" and self._was_zoomed)
+        except tk.TclError:
+            return
+        self.cfg["chart_window"] = {"geom": self._normal_geom, "zoomed": bool(zoomed)}
+        save_config(self.cfg)
+
+    def _on_move(self, e):
+        """Remember where the window sits while it is a normal (restored) window."""
+        if e.widget is not self.win or self.state != "window" or self._fs_busy:
+            return
+        st = self.win.state()
+        if st == "normal":
+            self._normal_geom = self.win.geometry()
+        if st != "iconic":
+            self._was_zoomed = st == "zoomed"
+
+    def _on_resize(self, e):
+        """The drawing surface changed size: lay the chart out again."""
+        w, h = e.width, e.height
+        if self.state == "compact" or w < 200 or h < 200 or (w, h) == (self.W, self.H):
+            return
+        self._resize_views(w)
+        self._layout(w, h)
+        if self.rates is not None:
+            for v in self.views.values():
+                self._clamp(v)
+                self._clamp(v, target=True)
+        self._redraw()
+
+    def _place(self):
+        """The flyout: centred over the chip, just above it."""
+        ax, ay, aw, _ = self.anchor
+        _, work = self._monitor()
+        x = min(max(work[0], ax + aw // 2 - self.W // 2),
+                work[2] - self.W - round(8 * self.s))
+        y = ay - self.H - round(10 * self.s)
+        self.label.config(width=self.W, height=self.H)
+        self.win.geometry(f"{self.W}x{self.H}+{x}+{y}")
+        self.win.update_idletasks()
+
+    def _hwnd(self):
+        user32 = ctypes.windll.user32
+        user32.GetParent.restype = wt.HWND
+        user32.GetParent.argtypes = (wt.HWND,)
+        return wt.HWND(user32.GetParent(self.win.winfo_id()) or self.win.winfo_id())
+
+    def _style_app_window(self):
+        """Title bar in the chart's colours (dark mode on Windows 10/11, the
+        exact background colour on Windows 11)."""
+        hwnd = self.hwnd = self._hwnd()
+        try:
+            dwm = ctypes.windll.dwmapi
+            dark = ctypes.c_int(0 if self.c is LIGHT else 1)
+            dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), 4)   # immersive dark mode
+            for attr, (r, g, b) in ((35, self.c["bg"]), (36, self.c["fg"]), (34, self.c["border"])):
+                col = ctypes.c_uint(r | (g << 8) | (b << 16))
+                dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(col), 4)
+        except Exception:
+            pass
+
+    def _style_window(self):
+        """The flyout: tool window (no taskbar button) that never takes focus,
+        with Windows 11 rounded corners and a subtle border."""
+        user32 = ctypes.windll.user32
+        hwnd = self.hwnd = self._hwnd()
+        user32.GetWindowLongW.argtypes = (wt.HWND, ctypes.c_int)
+        user32.SetWindowLongW.argtypes = (wt.HWND, ctypes.c_int, ctypes.c_long)
+        ex = user32.GetWindowLongW(hwnd, -20)
+        user32.SetWindowLongW(hwnd, -20, ((ex | 0x80) & ~0x40000) | 0x08000000)
+        try:
+            dwm = ctypes.windll.dwmapi
+            pref = ctypes.c_int(2)                                    # DWMWCP_ROUND
+            dwm.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), 4)
+            r, g, b = self.c["border"]
+            color = ctypes.c_uint(r | (g << 8) | (b << 16))
+            dwm.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(color), 4)
+        except Exception:
+            pass
+
+    # data -------------------------------------------------------------------
+    def _refresh(self):
+        self.refresh_job = None
+        if self.win is None:
+            return
+        if self.expanded:
+            try:
+                iconic = self.win.state() == "iconic"
+                if self.win.title() != self._title():
+                    self.win.title(self._title())
+            except tk.TclError:
+                return
+            if iconic:                    # minimized: nothing to draw
+                self.refresh_job = self.root.after(REFRESH_MS, self._refresh)
+                return
+        self.learn_offset()
+        if self.mode == "chart":
+            self._load()
+        if self.news:
+            self.news.maybe_refresh()
+        self._redraw()
+        # land just after each whole second so the candle countdown ticks evenly
+        delay = REFRESH_MS - int(time.time() * 1000) % 1000 + 20
+        self.refresh_job = self.root.after(delay, self._refresh)
+
+    def learn_offset(self):
+        """Measure the broker's UTC offset from a tick that just arrived.
+
+        A live tick's server time minus the real UTC clock is the offset
+        (rounded to the half hour). A tick counts as live if its time changed
+        since the last refresh, or if it already sits within a minute of a
+        half-hour offset. Stale ticks (market closed) are ignored.
+        """
+        global _server_offset
+        tick = self.get_tick()
+        t = tick and tick.get("time")
+        if not t:
+            return
+        prev, self._last_tick_time = self._last_tick_time, t
+        raw = t - time.time()
+        offset = round(raw / 1800) * 1800
+        live = (prev is not None and t != prev) or abs(raw - offset) < 60
+        if not live:
+            return
+        if abs(offset) <= 14 * 3600 and offset != _server_offset:
+            _server_offset = offset
+            self.cfg["server_utc_offset"] = offset
+            save_config(self.cfg)
+
+    def _load(self):
+        old = self.rates
+        new = None
+        if self.feed.connected and self.feed.symbol:
+            try:
+                r = mt5.copy_rates_from_pos(self.feed.symbol, TF_CODE[self.tf], 0, HISTORY)
+                if r is not None and len(r):
+                    new = r
+            except Exception:
+                new = None
+        # When a new candle opens while the user is looking at the past, keep
+        # the same candles on screen instead of letting them slide left.
+        if old is not None and new is not None and len(old) and len(new):
+            added = int((int(new["time"][-1]) - int(old["time"][-1])) // TF_SECONDS[self.tf])
+            v = self.view
+            if 0 < added < HISTORY and v.end_off < -0.5:
+                v.end_off -= added
+                v.target_end_off -= added
+                self._clamp(v)
+        self.rates = new
+
+    def reset_symbol(self):
+        """The chip switched to another symbol: drop candles and per-view state."""
+        self.rates = None
+        self.views = {}
+        self._sess_key, self._sess = None, []
+        if self.win is not None:
+            if self.refresh_job:
+                self.root.after_cancel(self.refresh_job)
+            self._refresh()
+
+    def set_tf(self, tf):
+        if tf == self.tf or self.mode != "chart":
+            return
+        self.tf = tf
+        self.rates = None
+        self.on_tf_change(tf)
+        if self.refresh_job:
+            self.root.after_cancel(self.refresh_job)
+        self._refresh()
+
+    # view math --------------------------------------------------------------
+    def _n(self):
+        return len(self.rates) if self.rates is not None else 0
+
+    def _clamp(self, v, target=False):
+        n = max(self._n(), MIN_BARS)
+        count = v.target_count if target else v.count
+        count = min(max(count, MIN_BARS), min(MAX_BARS, n + RIGHT_MARGIN))
+        lo_off = count * 0.7 - n                 # can't scroll far past the oldest candle
+        hi_off = count * 0.6                     # nor far into the empty future
+        end_off = v.target_end_off if target else v.end_off
+        end_off = min(max(end_off, lo_off), hi_off)
+        if target:
+            v.target_count, v.target_end_off = count, end_off
+        else:
+            v.count, v.end_off = count, end_off
+
+    def _window(self):
+        """(start, end) of the visible range in candle-index units."""
+        v = self.view
+        end = self._n() + v.end_off
+        return end - v.count, end
+
+    def _countdown(self):
+        """Time left in the live candle, like '04:37' or '2:15:09'; None when closed."""
+        sec = TF_SECONDS[self.tf]
+        now = time.time() + _server_offset          # broker server clock
+        left = int(self.rates["time"][-1]) + sec - now
+        if not 0 < left <= sec:                     # market closed / no fresh candle
+            return None
+        h, rem = divmod(math.ceil(left), 3600)
+        m, s = divmod(rem, 60)
+        return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+    def _bar_at(self, x):
+        cx0, _, cx1, _ = self.chart
+        start, end = self._window()
+        pos = start + (x - cx0) / (cx1 - cx0) * (end - start)
+        i = math.floor(pos)
+        return i if 0 <= i < self._n() else None
+
+    def _price_range(self):
+        """(lo, hi) of the price scale, or None without data."""
+        rates = self.rates
+        if rates is None:
+            return None
+        v = self.view
+        if not v.auto:
+            return v.lo, v.hi
+        n = len(rates)
+        start, end = self._window()
+        i0, i1 = max(0, math.floor(start)), min(n, math.ceil(end))
+        if i1 <= i0:
+            i0, i1 = max(0, n - 1), n
+        lo = float(rates["low"][i0:i1].min())
+        hi = float(rates["high"][i0:i1].max())
+        tick = self.get_tick()
+        if tick and i1 == n:
+            lo, hi = min(lo, tick["bid"]), max(hi, tick["bid"])
+        span = hi - lo or max(abs(hi) * 0.0005, 0.01)
+        mid, half = (hi + lo) / 2, span / 2 * 1.12
+        return mid - half, mid + half
+
+    def _scale_range(self, factor):
+        """Stretch (factor < 1) or squeeze (factor > 1) the fixed price range."""
+        v = self.view
+        mid, half = (v.lo + v.hi) / 2, (v.hi - v.lo) / 2 * factor
+        half = max(half, 0.005)
+        v.lo, v.hi = mid - half, mid + half
+
+    # animation --------------------------------------------------------------
+    def _animate(self):
+        self.anim_job = None
+        v = self.view
+        done = True
+        # ease by elapsed time, not per frame: the glide takes the same time
+        # whether a frame takes 5 ms (small flyout) or 30 ms (full screen)
+        now = time.perf_counter()
+        dt = min(now - (self._anim_t or now - FRAME_MS / 1000), 0.1)
+        self._anim_t = now
+        k = 1 - (1 - 0.32) ** (dt * 1000 / FRAME_MS)
+        for cur, tgt in (("count", "target_count"), ("end_off", "target_end_off")):
+            a, b = getattr(v, cur), getattr(v, tgt)
+            if abs(b - a) > 0.01:
+                setattr(v, cur, a + (b - a) * k)
+                done = False
+            else:
+                setattr(v, cur, b)
+        self._redraw()
+        if not done and self.win is not None:
+            self.anim_job = self.root.after(FRAME_MS, self._animate)
+        else:
+            self._anim_t = None
+
+    def _start_anim(self):
+        if self.anim_job is None:
+            self._anim_t = None
+            self.anim_job = self.root.after(0, self._animate)
+
+    def zoom(self, steps, x):
+        v = self.view
+        cx0, _, cx1, _ = self.chart
+        f = min(max((x - cx0) / (cx1 - cx0), 0.0), 1.0)
+        n = self._n()
+        start = n + v.target_end_off - v.target_count
+        anchor = start + f * v.target_count          # candle under the pointer stays put
+        v.target_count = v.target_count * (ZOOM_STEP ** steps)
+        self._clamp(v, target=True)
+        new_start = anchor - f * v.target_count
+        v.target_end_off = new_start + v.target_count - n
+        self._clamp(v, target=True)
+        self._start_anim()
+
+    def reset_zoom(self):
+        v = self.view
+        v.target_count, v.target_end_off = min(self.default_bars(), MAX_BARS), RIGHT_MARGIN
+        self._clamp(v, target=True)
+        self._start_anim()
+
+    def toggle_session_liq(self):
+        self.sess_on = not self.sess_on
+        self.cfg["chart_session_liq"] = self.sess_on
+        save_config(self.cfg)
+        self._redraw()
+
+    def _session_levels(self, last_px):
+        """Last sessions' and previous day's highs/lows (session_liquidity),
+        recomputed every 20 s; the live price marks fresh sweeps in between."""
+        feed = self.feed
+        if not (feed.connected and feed.symbol):
+            return []
+        key = (feed.symbol, _server_offset, int(time.time() // 20))
+        if key != self._sess_key:
+            self._sess_key = key
+            try:
+                m5 = mt5.copy_rates_from_pos(feed.symbol, mt5.TIMEFRAME_M5, 0, SL.M5_BARS)
+                d1 = mt5.copy_rates_from_pos(feed.symbol, mt5.TIMEFRAME_D1, 0, 3)
+                self._sess = SL.compute(m5, d1, _server_offset)
+            except Exception:
+                self._sess = []
+        return SL.with_live(self._sess, last_px)
+
+    def toggle_liquidity(self):
+        self.liq_on = not self.liq_on
+        self.cfg["chart_liquidity"] = self.liq_on
+        save_config(self.cfg)
+        self._redraw()
+
+    def toggle_sr(self):
+        self.sr_on = not self.sr_on
+        self.cfg["chart_sr"] = self.sr_on
+        save_config(self.cfg)
+        self._redraw()
+
+    def toggle_spikes(self):
+        self.spike_on = not self.spike_on
+        self.cfg["chart_spikes"] = self.spike_on
+        save_config(self.cfg)
+        self._redraw()
+
+    def toggle_smc(self):
+        self.smc_on = not self.smc_on
+        self.cfg["chart_smc"] = self.smc_on
+        save_config(self.cfg)
+        self._redraw()
+
+    def _smc_zones(self):
+        """smc_zones() for this timeframe's closed candles; cached per new candle."""
+        r = self.rates
+        key = (self.tf, len(r), int(r["time"][-1]))
+        if key != self._smc_key:
+            self._smc_key = key
+            self._smc = smc_zones(r["open"][:-1], r["high"][:-1], r["low"][:-1],
+                                  r["close"][:-1])
+        return self._smc
+
+    def _sr_zones(self):
+        """sr_zones() for this timeframe's closed candles; cached per new candle."""
+        r = self.rates
+        key = (self.tf, len(r), int(r["time"][-1]))
+        if key != self._sr_key:
+            self._sr_key = key
+            self._sr = sr_zones(r["high"][:-1], r["low"][:-1], r["close"][:-1])
+        return self._sr
+
+    def _liquidity(self, last_px):
+        """liquidity_levels() for the loaded candles, with the live candle
+        stretched to the current tick; cached until a candle changes."""
+        r = self.rates
+        highs, lows = r["high"].astype(float), r["low"].astype(float)
+        highs[-1], lows[-1] = max(highs[-1], last_px), min(lows[-1], last_px)
+        key = (self.tf, len(r), int(r["time"][-1]), highs[-1], lows[-1])
+        if key != self._liq_key:
+            self._liq_key, self._liq = key, liquidity_levels(highs, lows)
+        return self._liq
+
+    def reset_scale(self):
+        self.view.auto = True
+        self._redraw()
+
+    # interaction ------------------------------------------------------------
+    def _on_leave(self, _e):
+        if self.drag is not None:
+            return                      # still dragging; Tk keeps sending us motion
+        self.pointer, self.hover_tab, self.hover_mode, self.hover_win = None, None, None, None
+        self.hover_axis = self.hover_symbol = self.hover_liq = self.hover_sr = False
+        self.hover_sess = False
+        self.hover_smc = self.hover_spike = False
+        if not self.expanded and self._pointer_outside():
+            self.hide()                 # left the flyout itself: close at once
+            return
+        self._redraw()
+        self.request_hide()
+
+    def _pointer_outside(self):
+        """Whether the mouse is really off the flyout (Tk also sends Leave
+        when a click grabs the pointer)."""
+        try:
+            x, y = self.win.winfo_pointerxy()
+            wx, wy = self.win.winfo_rootx(), self.win.winfo_rooty()
+        except tk.TclError:
+            return True
+        return not (wx <= x < wx + self.W and wy <= y < wy + self.H)
+
+    def _on_motion(self, e):
+        self.cancel_hide()
+        self.pointer = (e.x, e.y)
+        self.hover_mode = next((k for k, r in self.mode_rects if inside(r, e.x, e.y)), None)
+        self.hover_win = next((k for k, r in self.win_rects if inside(r, e.x, e.y)), None)
+        if self.mode != "chart":
+            self.hover_symbol = inside(self.symbol_rect, e.x, e.y)
+            self.hover_spike = inside(self.spike_rect, e.x, e.y)
+            cursor = ("hand2" if self.hover_mode or self.hover_symbol or self.hover_spike
+                      or self.hover_win
+                      else self.panes[self.mode].cursor(e.x, e.y))
+            if self.label.cget("cursor") != cursor:
+                self.label.config(cursor=cursor)
+            self._redraw()
+            return
+        self.hover_tab = next((n for n, r in self.tab_rects if inside(r, e.x, e.y)), None)
+        self.hover_axis = inside(self.axis, e.x, e.y)
+        self.hover_symbol = inside(self.symbol_rect, e.x, e.y)
+        self.hover_liq = inside(self.liq_rect, e.x, e.y)
+        self.hover_sess = inside(self.sess_rect, e.x, e.y)
+        self.hover_sr = inside(self.sr_rect, e.x, e.y)
+        self.hover_smc = inside(self.smc_rect, e.x, e.y)
+        self.hover_spike = inside(self.spike_rect, e.x, e.y)
+        if (self.hover_tab or self.hover_symbol or self.hover_liq or self.hover_sr or self.hover_sess
+                or self.hover_smc or self.hover_spike or self.hover_mode or self.hover_win
+                or inside(self.auto_rect, e.x, e.y)):
+            cursor = "hand2"
+        elif self.hover_axis:
+            cursor = "sb_v_double_arrow"
+        elif inside(self.chart, e.x, e.y):
+            cursor = "tcross"
+        else:
+            cursor = ""
+        if self.label.cget("cursor") != cursor:
+            self.label.config(cursor=cursor)
+        self._redraw()
+
+    def _on_press(self, e):
+        for key, r in self.win_rects:
+            if inside(r, e.x, e.y):
+                if key == "close":
+                    self.hide()
+                elif key == "max":
+                    self.toggle_max()
+                else:
+                    self.toggle_full()
+                return
+        if inside(self.symbol_rect, e.x, e.y):
+            if not self.expanded:
+                self.hide()               # the window stays; the flyout makes way
+            self.on_change_pair()
+            return
+        for key, r in self.mode_rects:
+            if inside(r, e.x, e.y):
+                self.set_mode(key)
+                return
+        if self.mode != "chart":
+            if inside(self.spike_rect, e.x, e.y):
+                self.toggle_spikes()
+            elif self.panes[self.mode].press(e.x, e.y):
+                self._redraw()
+            return
+        for name, r in self.tab_rects:
+            if inside(r, e.x, e.y):
+                self.set_tf(name)
+                return
+        if inside(self.auto_rect, e.x, e.y):
+            self.reset_scale()
+            return
+        if inside(self.sess_rect, e.x, e.y):
+            self.toggle_session_liq()
+            return
+        if inside(self.liq_rect, e.x, e.y):
+            self.toggle_liquidity()
+            return
+        if inside(self.sr_rect, e.x, e.y):
+            self.toggle_sr()
+            return
+        if inside(self.smc_rect, e.x, e.y):
+            self.toggle_smc()
+            return
+        if inside(self.spike_rect, e.x, e.y):
+            self.toggle_spikes()
+            return
+        v = self.view
+        if self.rates is None:
+            return
+        if inside(self.axis, e.x, e.y):
+            v.go_manual(self._price_range())
+            self.drag = ("axis", e.y, v.lo, v.hi)
+        elif inside(self.chart, e.x, e.y):
+            self.label.config(cursor="fleur")
+            self.drag = ("pan", e.x, e.y, v.end_off, v.lo, v.hi)
+
+    def _on_drag(self, e):
+        if not self.drag:
+            return
+        v = self.view
+        self.pointer = (e.x, e.y)
+        cx0, cy0, cx1, cy1 = self.chart
+        if self.drag[0] == "axis":
+            _, y0, lo0, hi0 = self.drag
+            # drag down = squeeze candles, drag up = stretch them (TradingView)
+            factor = min(max(math.exp((e.y - y0) * 0.006), 0.02), 50.0)
+            v.lo, v.hi = lo0, hi0
+            self._scale_range(factor)
+        else:
+            _, x0, y0, end0, lo0, hi0 = self.drag
+            v.end_off = end0 - (e.x - x0) * v.count / (cx1 - cx0)
+            self._clamp(v)
+            v.target_end_off = v.end_off
+            if not v.auto:                 # free vertical pan once auto-scale is off
+                shift = (e.y - y0) * (hi0 - lo0) / (cy1 - cy0)
+                v.lo, v.hi = lo0 + shift, hi0 + shift
+        self._redraw()
+
+    def _on_release(self, e):
+        self.drag = None
+        self._on_motion(e)
+        if not (0 <= e.x < self.W and 0 <= e.y < self.H):
+            self.pointer = None
+            if not self.expanded:
+                self.hide()             # a drag that ended outside the flyout
+            else:
+                self.request_hide()
+
+    def _on_double(self, e):
+        # double-click the header (like a title bar): maximize / restore
+        if (e.y < self.mode_y and not inside(self.symbol_rect, e.x, e.y)
+                and not any(inside(r, e.x, e.y) for _, r in self.win_rects)):
+            self._toggle_zoom()
+            return
+        if self.mode != "chart":
+            return
+        if inside(self.axis, e.x, e.y):
+            self.reset_scale()
+        elif inside(self.chart, e.x, e.y):
+            self.reset_zoom()
+
+    def _on_wheel(self, e):
+        steps = e.delta / 120
+        if steps and self.mode != "chart":
+            if self.panes[self.mode].wheel(steps, e.x, e.y):
+                self._redraw()
+            return
+        if not steps or self.rates is None:
+            return
+        if inside(self.axis, e.x, e.y):
+            self.view.go_manual(self._price_range())
+            self._scale_range(0.9 ** steps)
+            self._redraw()
+        else:
+            self.zoom(steps, e.x)
+
+    def _on_shift_wheel(self, e):
+        steps = e.delta / 120
+        if self.mode != "chart":
+            self._on_wheel(e)
+            return
+        if not steps or self.rates is None:
+            return
+        v = self.view
+        v.target_end_off -= steps * max(1.0, v.target_count * 0.1)
+        self._clamp(v, target=True)
+        self._start_anim()
+
+    # rendering helpers ------------------------------------------------------
+    def _pill(self, w, h, color, radius=None):
+        """Anti-aliased rounded rectangle sprite (RGBA), cached."""
+        key = (w, h, color, radius)
+        img = self._pills.get(key)
+        if img is None:
+            SS = 4
+            r = round((radius if radius is not None else 4) * self.s) * SS
+            big = Image.new("RGBA", (w * SS, h * SS), color + (0,))
+            ImageDraw.Draw(big).rounded_rectangle((0, 0, w * SS - 1, h * SS - 1), r,
+                                                  fill=color + (255,))
+            img = big.resize((w, h), Image.LANCZOS)
+            if len(self._pills) > 256:
+                self._pills.clear()
+            self._pills[key] = img
+        return img
+
+    def _paste_pill(self, img, rect, color, radius=None):
+        x0, y0, x1, y1 = (round(v) for v in rect)
+        sprite = self._pill(max(1, x1 - x0), max(1, y1 - y0), color, radius)
+        img.paste(sprite, (x0, y0), sprite)
+
+    def _base(self):
+        """Background + timeframe control; only rebuilt when they change."""
+        key = (self.tf, self.hover_tab, self.liq_on, self.hover_liq, self.sr_on, self.hover_sr,
+               self.smc_on, self.hover_smc, self.mode, self.hover_mode, self.W, self.H,
+               self.sess_on, self.hover_sess)
+        if key != self._base_key:
+            img = Image.new("RGB", (self.W, self.H), self.c["bg"])
+            self._draw_modes(img)
+            if self.mode != "chart":
+                self._base_img, self._base_key = img, key
+                return self._base_img.copy()
+            self._paste_pill(img, self.tab_track, self.c["track"], 7)
+            for name, rect in self.tab_rects:
+                if name == self.tf:
+                    self._paste_pill(img, rect, self.c["tab_on"], 6)
+                elif name == self.hover_tab:
+                    self._paste_pill(img, rect, self.c["tab_hover"], 6)
+            d = FastDraw(img)
+            for name, (x0, y0, x1, y1) in self.tab_rects:
+                col = (self.c["tab_on_fg"] if name == self.tf else
+                       self.c["fg"] if name == self.hover_tab else self.c["dim"])
+                d.text(((x0 + x1) / 2, (y0 + y1) / 2), name, font=self.f_tab, fill=col,
+                       anchor="mm")
+            # overlay toggles: gold like the selected timeframe when on
+            c, s = self.c, self.s
+            self._toggle(img, self.sr_rect, "S/R", self.sr_on, self.hover_sr, ("res", "sup"), "bars")
+            self._toggle(img, self.smc_rect, "OB · FVG", self.smc_on, self.hover_smc,
+                         ("bear_z", "bull_z"), "boxes")
+            self._toggle(img, self.liq_rect, "Liquidity", self.liq_on, self.hover_liq,
+                         ("bsl", "ssl"), "dots")
+            self._toggle(img, self.sess_rect, SESS_LABEL, self.sess_on, self.hover_sess,
+                         ("s_london", "s_tokyo"), "bars")
+            # usage hint between the view switcher and the session toggle, when it fits
+            d = FastDraw(img)
+            hint = "Scroll to zoom · drag to pan · drag the price axis to stretch"
+            room = self.sess_rect[0] - self.mode_track[2] - round(24 * s)
+            if self.f_axis.getlength(hint) <= room:
+                d.text((self.sess_rect[0] - round(12 * s),
+                        (self.mode_track[1] + self.mode_track[3]) / 2),
+                       hint, font=self.f_axis, fill=c["faint"], anchor="rm")
+            self._base_img, self._base_key = img, key
+        return self._base_img.copy()
+
+    def _draw_win_buttons(self, img):
+        """Full screen, open-as-window and (in full screen) close, as line icons."""
+        c, s = self.c, self.s
+        d = FastDraw(img)
+        lw = max(1, round(1.2 * s))
+        for key, rect in self.win_rects:
+            hover = key == self.hover_win
+            if hover:
+                self._paste_pill(img, rect, (196, 43, 28) if key == "close" else c["tab_hover"], 5)
+            col = (255, 255, 255) if hover and key == "close" else c["fg"] if hover else c["dim"]
+            cx, cy = (rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2
+            r = round(4.5 * s)
+            if key == "close":
+                d.line((cx - r, cy - r, cx + r, cy + r), fill=col, width=lw)
+                d.line((cx - r, cy + r, cx + r, cy - r), fill=col, width=lw)
+            elif key == "max":                     # open as a window: a window outline
+                d.rectangle((cx - r, cy - r, cx + r, cy + r), outline=col, width=lw)
+                d.line((cx - r, cy - r + round(2 * s), cx + r, cy - r + round(2 * s)),
+                       fill=col, width=lw)
+            else:                                  # full screen: corner brackets
+                k = round(3 * s)
+                inward = self.state == "full"
+                for sx in (-1, 1):
+                    for sy in (-1, 1):
+                        x, y = cx + sx * r, cy + sy * r
+                        if inward:                 # exit: corners point to the centre
+                            d.line((x - sx * k, y, x - sx * k, y - sy * k, x, y - sy * k),
+                                   fill=col, width=lw)
+                        else:
+                            d.line((x - sx * k, y, x, y, x, y - sy * k), fill=col, width=lw)
+
+    def _draw_modes(self, img):
+        """The Chart / Sessions / News switcher."""
+        c = self.c
+        self._paste_pill(img, self.mode_track, c["track"], 7)
+        d = FastDraw(img)
+        for key, rect in self.mode_rects:
+            on, hover = key == self.mode, key == self.hover_mode
+            if on:
+                self._paste_pill(img, rect, c["fg"], 6)
+            elif hover:
+                self._paste_pill(img, rect, c["tab_hover"], 6)
+            d.text(((rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2), dict(MODES)[key],
+                   font=self.f_tab, fill=c["bg"] if on else c["fg"] if hover else c["dim"],
+                   anchor="mm")
+
+    def _toggle(self, img, rect, text, on, hover, kinds, glyph):
+        """On/off pill with a two-colour glyph (dots or bars) before its label."""
+        c, s = self.c, self.s
+        self._paste_pill(img, rect, c["tab_on"] if on else
+                         c["tab_hover"] if hover else c["track"], 7)
+        d = FastDraw(img)
+        cy = (rect[1] + rect[3]) / 2
+        gx, r = rect[0] + round(13 * s), round(2.5 * s)
+        for dy, kind in ((-r - round(1 * s), kinds[0]), (r + round(1 * s), kinds[1])):
+            col = c[kind] if on else c["faint"]
+            if glyph == "dots":
+                d.ellipse((gx - r, cy + dy - r, gx + r, cy + dy + r), fill=col)
+            elif glyph == "boxes":
+                d.rectangle((gx - r - round(1.5 * s), cy + dy - r + round(0.5 * s),
+                             gx + r + round(1.5 * s), cy + dy + r - round(0.5 * s)), fill=col)
+            else:
+                d.rectangle((gx - r - round(1.5 * s), cy + dy - round(1 * s),
+                             gx + r + round(1.5 * s), cy + dy + round(1 * s)), fill=col)
+        d.text((gx + round(9 * s), cy), text, font=self.f_tab, anchor="lm",
+               fill=c["tab_on_fg"] if on else c["fg"] if hover else c["dim"])
+
+    def _dash_mask(self, length, on, period, vertical):
+        """A 1-pixel dash pattern as a paste mask, cached: one paste draws a
+        whole dashed line instead of hundreds of tiny line segments."""
+        key = (length, on, period, vertical)
+        m = self._masks.get(key)
+        if m is None:
+            row = bytes(255 if i % period < on else 0 for i in range(length))
+            m = Image.frombytes("L", (1, length) if vertical else (length, 1), row)
+            if len(self._masks) > 512:
+                self._masks.clear()
+            self._masks[key] = m
+        return m
+
+    def _dashed(self, d, x0, y0, length, color, on, gap, vertical=False):
+        img = getattr(d, "_image", None)
+        x0, y0, length = round(x0), round(y0), round(length)
+        if length <= 0:
+            return
+        if img is None:                                  # fallback: plain segments
+            p = 0
+            while p < length:
+                q = min(p + on - 1, length - 1)
+                d.line((x0, y0 + p, x0, y0 + q) if vertical else (x0 + p, y0, x0 + q, y0),
+                       fill=color)
+                p += on + gap
+            return
+        mask = self._dash_mask(length, on, on + gap, vertical)
+        box = (x0, y0, x0 + 1, y0 + length) if vertical else (x0, y0, x0 + length, y0 + 1)
+        img.paste(color, box, mask)
+
+    def _dotted_h(self, d, y, x0, x1, color):
+        dot, gap = max(1, round(2 * self.s)), round(3 * self.s)
+        self._dashed(d, x0, y, x1 - x0 + 1, color, dot + 1, max(0, gap - 1))
+
+    def _dotted_v(self, d, x, y0, y1, color):
+        dot, gap = max(1, round(2 * self.s)), round(3 * self.s)
+        self._dashed(d, x, y0, y1 - y0 + 1, color, dot + 1, max(0, gap - 1), vertical=True)
+
+    # Label spacings that land on natural boundaries (minutes, hours, days, weeks).
+    LABEL_INTERVALS = (60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 14400, 21600,
+                       43200, 86400, 172800, 604800)
+
+    def _time_label_every(self, slot):
+        """Seconds between time labels, or None for month boundaries."""
+        min_px = 70 * self.s
+        sec = TF_SECONDS[self.tf]
+        for interval in self.LABEL_INTERVALS:
+            if interval % sec == 0 and interval / sec * slot >= min_px:
+                return interval
+        return None
+
+    def _redraw(self):
+        """Ask for a frame. Mouse events only change state; the frame is drawn
+        once Tk has no more input waiting, so a burst of motion/wheel events
+        costs one render instead of a queue of stale ones (no lag behind
+        the pointer, even when big frames take a while)."""
+        if self.win is not None and self.frame_job is None:
+            self.frame_job = self.root.after_idle(self._draw_frame)
+
+    def _draw_frame(self):
+        self.frame_job = None
+        if self.win is None:
+            return
+        img = self.render()
+        if self._dib is None or self._dib.size != img.size:
+            self._dib = ImageWin.Dib("RGB", img.size)
+        self._dib.paste(img)                 # into a Windows DIB (~2 ms full screen)
+        self._blit()
+
+    def _blit(self):
+        """Copy the last frame onto the window."""
+        if self.win is None or self._dib is None:
+            return
+        user32 = ctypes.windll.user32
+        hwnd = self.label.winfo_id()
+        hdc = user32.GetDC(hwnd)
+        if hdc:
+            try:
+                self._dib.expose(hdc)
+            finally:
+                user32.ReleaseDC(hwnd, hdc)
+
+    # rendering --------------------------------------------------------------
+    def render(self):
+        c, s, p, W = self.c, self.s, self.pad, self.W
+        img = self._base()
+        d = FastDraw(img)
+        tick = self.get_tick()
+
+        # header: clickable symbol title (opens Change pair) + description
+        title = self.cfg.get("label") or "XAU/USD"
+        tw = self.f_sym.getlength(title)
+        ty = round(14 * s)
+        th = round(18 * s)
+        self.symbol_rect = (p - round(6 * s), ty - round(4 * s),
+                            p + tw + round(26 * s), ty + th + round(2 * s))
+        if self.hover_symbol:
+            self._paste_pill(img, self.symbol_rect, c["tab_hover"], 6)
+        d.text((p, ty), title, font=self.f_sym, fill=c["fg"], anchor="lt")
+        chev_x, chev_y = p + tw + round(10 * s), ty + th / 2
+        cw_ = round(4 * s)
+        d.line((chev_x - cw_, chev_y - cw_ / 2, chev_x, chev_y + cw_ / 2,
+                chev_x + cw_, chev_y - cw_ / 2), fill=c["dim"], width=max(1, round(1.4 * s)))
+        sub = self.feed.description or ""
+        if self.feed.symbol:
+            sub = f"{sub}  ·  {self.feed.symbol}" if sub else self.feed.symbol
+        d.text((p, round(38 * s)), sub, font=self.f_sub, fill=c["dim"], anchor="lt")
+        px = self.price_x
+        if tick:
+            d.text((px, round(12 * s)), self.fmt(tick["bid"]), font=self.f_price,
+                   fill=c["fg"], anchor="rt")
+            if tick.get("change") is not None:
+                col = c["up"] if tick["change"] >= 0 else c["down"]
+                d.text((W - p, round(39 * s)),
+                       f"{self.fmt(tick['change'], sign=True)}  ({tick['pct']:+.2f}%)  today",
+                       font=self.f_chg, fill=col, anchor="rt")
+        else:
+            d.text((px, round(16 * s)), "MT5 offline", font=self.f_chg,
+                   fill=c["dim"], anchor="rt")
+        self._draw_win_buttons(img)
+
+        if self.mode != "chart":
+            pane = self.panes[self.mode]
+            text, col = pane.status()
+            if text:
+                room = W - p - self.mode_track[2] - round(12 * s)
+                d.text((W - p, (self.mode_track[1] + self.mode_track[3]) / 2),
+                       _fit_text(self.f_axis, text, room), font=self.f_axis,
+                       fill=col or c["dim"], anchor="rm")
+            pane.render(img, d, (p, self.tabs_y, W - p, self.sep_y - round(8 * s)))
+            d.line((p, self.sep_y, W - p, self.sep_y), fill=c["grid"])
+            note = ("All times in Pakistan time" if self.mode == "sessions" else
+                    "Calendar: Forex Factory · today, Pakistan time")
+            d.text((p, self.footer_y), note, font=self.f_ohlc_k, fill=c["dim"], anchor="lm")
+            up = self.spikes.upcoming() if self.spikes and self.spikes.spikes else None
+            if up:
+                self._spike_pill(img, d, up, p + self.f_ohlc_k.getlength(note))
+            else:
+                self.spike_rect = (0, 0, 0, 0)
+            return img
+
+        rates = self.rates
+        cx0, cy0, cx1, cy1 = self.chart
+        cw, ch = cx1 - cx0, cy1 - cy0
+        if rates is None:
+            d.text(((cx0 + cx1) / 2 + self.axis_w / 2, (cy0 + cy1) / 2),
+                   "Chart unavailable — MetaTrader 5 is not connected",
+                   font=self.f_sub, fill=c["dim"], anchor="mm")
+            return img
+
+        v = self.view
+        n = len(rates)
+        start, end = self._window()
+        slot = cw / (end - start)
+        lo, hi = self._price_range()
+        last_px = tick["bid"] if tick else float(rates["close"][-1])
+
+        def xc(i):          # x centre of candle i (chart-local)
+            return (i + 0.5 - start) * slot
+
+        def yp(price):      # y of a price (chart-local)
+            return (hi - price) / (hi - lo) * ch
+
+        # The plot is drawn on its own layer so candles clip at the edges.
+        layer = Image.new("RGB", (cw, ch), c["bg"])
+        ld = FastDraw(layer)
+
+        # horizontal grid
+        step = nice_step(hi - lo, max(3, int(ch / (34 * s))))
+        dec = step_decimals(step)
+        grid_prices = []
+        k = math.ceil(lo / step)
+        while k * step <= hi:
+            y = round(yp(k * step))
+            ld.line((0, y, cw, y), fill=c["grid"])
+            grid_prices.append((k * step, y))
+            k += 1
+
+        # vertical grid + time labels on round times
+        i0, i1 = max(0, math.floor(start)), min(n, math.ceil(end))
+        every = self._time_label_every(slot)
+        times = rates["time"]
+        time_marks = []
+        # Marks fall on round Pakistan times, unless the candles themselves
+        # don't (4H/1D candles open on server boundaries, e.g. 3 AM PKT).
+        shift = pk_shift()
+        if shift % TF_SECONDS[self.tf]:
+            shift = 0
+        for i in range(i0, i1):
+            t = int(times[i])
+            if every is None:               # month boundaries (zoomed-out daily chart)
+                mark = i > 0 and server_time(t).month != server_time(times[i - 1]).month
+            else:
+                mark = (t + shift) % every == 0
+            if mark:
+                x = round(xc(i))
+                ld.line((x, 0, x, ch), fill=c["grid"])
+                time_marks.append((i, x, t))
+
+        # hovered candle band + crosshair position
+        ptr = self.pointer
+        cross = ptr is not None and inside(self.chart, *ptr)
+        hover_i = self._bar_at(ptr[0]) if cross else None
+        if hover_i is not None and slot >= 4:
+            x = xc(hover_i)
+            ld.rectangle((round(x - slot / 2), 0, round(x + slot / 2) - 1, ch), fill=c["band"])
+
+        # spike times: an amber band on every candle that holds one (intraday
+        # charts only), and a dashed line where the next one will start
+        tf_sec = TF_SECONDS[self.tf]
+        spike_marks, hover_spike = [], None
+        sclock = self.spikes if self.spikes and self.spikes.spikes and tf_sec < 3600 else None
+        if sclock:
+            off = _server_offset
+            for i in range(i0, i1):
+                sp = sclock.at(int(times[i]) - off, tf_sec)
+                if sp is None:
+                    continue
+                if i == hover_i:
+                    hover_spike = sp
+                if self.spike_on:
+                    x, half = xc(i), max(slot, 3) / 2
+                    ld.rectangle((round(x - half), 0, round(x + half) - 1, ch),
+                                 fill=_mix(c["bg"], c["spike"], 0.12 if i != hover_i else 0.2))
+                    spike_marks.append(x)
+            up = sclock.upcoming()
+            if self.spike_on and up and up[1] > 0:
+                fx = xc(n - 1 + (time.time() + up[1] + off - int(times[-1])) / tf_sec - 0.5)
+                if 0 <= fx <= cw:
+                    dash, gap_ = round(3 * s), round(3 * s)
+                    self._dashed(ld, fx, 0, ch + 1, _mix(c["bg"], c["spike"], 0.7),
+                                 dash + 1, max(0, gap_ - 1), vertical=True)
+                    spike_marks.append(fx)
+
+        # support / resistance: the nearest tested zones either side of the price
+        sr_draw = []
+        if self.sr_on:
+            above = sorted((z for z in self._sr_zones() if len(z[2]) >= SR_MIN_TESTS
+                            and z[0] > last_px), key=lambda z: z[0])[:SR_PER_SIDE]
+            below = sorted((z for z in self._sr_zones() if len(z[2]) >= SR_MIN_TESTS
+                            and z[1] < last_px), key=lambda z: -z[1])[:SR_PER_SIDE]
+            at = [z for z in self._sr_zones() if len(z[2]) >= SR_MIN_TESTS
+                  and z[0] <= last_px <= z[1]]
+            for lo_, hi_, tests in above + below + at:
+                kind = "res" if (lo_ + hi_) / 2 > last_px else "sup"
+                y0, y1 = round(yp(hi_)), round(yp(lo_))
+                if y1 < 0 or y0 > ch:
+                    continue
+                col = c[kind]
+                ld.rectangle((0, max(0, y0), cw, min(ch, y1)), fill=_mix(c["bg"], col, 0.13))
+                for yy in (y0, y1):
+                    if 0 <= yy <= ch:
+                        ld.line((0, yy, cw, yy), fill=_mix(c["bg"], col, 0.4))
+                sr_draw.append((kind, y0, y1, tests, col))
+
+        # order blocks and fair value gaps at liquidity: boxes from their origin
+        # candle to the right edge (FVGs first so OBs sit on top of them)
+        smc_draw = []
+        if self.smc_on:
+            zones = pick_smc(self._smc_zones(), last_px)
+            for z in sorted(zones, key=lambda z: z["kind"] != "fvg"):
+                y0, y1 = round(yp(z["hi"])), round(yp(z["lo"]))
+                x0 = round(xc(z["start"]) - slot / 2)
+                if y1 < 0 or y0 > ch or x0 > cw:
+                    continue
+                col = c["bull_z" if z["side"] == "bull" else "bear_z"]
+                fresh = not z["touched"]
+                yt, yb, xl = max(0, y0), min(ch, max(y1, y0 + 1)), max(0, x0)
+                if z["kind"] == "ob":
+                    ld.rectangle((xl, yt, cw, yb), fill=_mix(c["bg"], col, 0.24 if fresh else 0.15))
+                    edge = _mix(c["bg"], col, 0.7 if fresh else 0.5)
+                    for yy in (y0, y1):
+                        if 0 <= yy <= ch:
+                            ld.line((xl, yy, cw, yy), fill=edge)
+                    if x0 >= 0:
+                        ld.line((x0, yt, x0, yb), fill=edge)
+                else:
+                    # whole gap faint, the still-unfilled part stronger
+                    ld.rectangle((xl, yt, cw, yb), fill=_mix(c["bg"], col, 0.06))
+                    oy0 = max(0, round(yp(z["open_hi"])))
+                    oy1 = min(ch, max(round(yp(z["open_lo"])), oy0 + 1))
+                    if oy1 >= 0 and oy0 <= ch:
+                        ld.rectangle((xl, oy0, cw, oy1), fill=_mix(c["bg"], col, 0.14))
+                    edge = _mix(c["bg"], col, 0.55)
+                    for yy in (y0, y1):
+                        if 0 <= yy <= ch:
+                            self._dotted_h(ld, yy, xl, cw, edge)
+                    ce = round((y0 + y1) / 2)       # consequent encroachment (50%)
+                    if y1 - y0 >= 6 * s and 0 <= ce <= ch:
+                        self._dotted_h(ld, ce, xl, cw, _mix(c["bg"], col, 0.32))
+                smc_draw.append((z, xl, yt, yb, col))
+
+        # liquidity: resting levels run to the right edge, swept ones stop at the sweep
+        liq_labels = []
+        if self.liq_on:
+            lw_ = max(1, round(s))
+            for kind, i, level, swept in self._liquidity(last_px):
+                y = round(yp(level))
+                x0 = max(-2, xc(i))
+                x1 = min(cw + 2, xc(swept)) if swept is not None else cw
+                if not 0 <= y <= ch or x1 < 0 or x0 > cw:
+                    continue
+                if swept is not None and xc(i) < 0:
+                    continue                 # old sweeps whose swing is off-screen: clutter
+                col = c[kind]
+                if swept is None:
+                    ld.line((round(x0), y, cw, y), fill=_mix(c["bg"], col, 0.8), width=lw_)
+                    liq_labels.append((kind, y, col))
+                else:
+                    self._dotted_h(ld, y, round(x0), round(x1), _mix(c["bg"], col, 0.55))
+                    rr = round(2.5 * s)
+                    ld.ellipse((round(x1) - rr, y - rr, round(x1) + rr, y + rr),
+                               outline=_mix(c["bg"], col, 0.8), width=lw_)
+
+        # session liquidity: last Asian / London / NY session and previous-day
+        # highs and lows. A thick segment spans the session itself; from its
+        # close the level runs on solid while untaken, dotted up to the
+        # candle that swept it.
+        sess_tags = []
+        if self.sess_on:
+            off = _server_offset
+            tf_sec_ = TF_SECONDS[self.tf]
+            t_arr = times.astype("int64")
+
+            def xt(utc):                     # x (chart-local) of a UTC moment
+                ts = utc + off
+                k = int(np.searchsorted(t_arr, ts, side="right")) - 1
+                if k < 0:
+                    return -1e9
+                return (k + min((ts - int(t_arr[k])) / tf_sec_, 1.0) - start) * slot
+
+            lw_ = max(1, round(s))
+            # previous day first, so session segments draw on top of it
+            for lv in sorted(self._session_levels(last_px), key=lambda v: v.key != "pd"):
+                y = round(yp(lv.price))
+                if not 0 <= y <= ch:
+                    continue
+                col = c["pd" if lv.key == "pd" else "s_" + lv.key]
+                xa, xb = xt(lv.start), xt(lv.end)
+                if xb < 0 and lv.swept is not None and xt(lv.swept) < 0:
+                    continue                 # level and its sweep both off to the left
+                xa_, xb_ = max(0, xa), min(cw, max(0, xb))
+                if xb_ > xa_:
+                    ld.line((round(xa_), y, round(xb_), y), fill=_mix(c["bg"], col, 0.95),
+                            width=max(2, round(2 * s)))
+                if lv.swept is None:
+                    ld.line((round(xb_), y, cw, y), fill=_mix(c["bg"], col, 0.7), width=lw_)
+                    sess_tags.append((lv, y, col, None))
+                else:
+                    xs = min(cw, xt(lv.swept) + slot / 2)
+                    if xs > xb_:
+                        self._dotted_h(ld, y, round(xb_), round(xs), _mix(c["bg"], col, 0.6))
+                    rr = round(2.5 * s)
+                    if 0 <= xs <= cw:
+                        ld.ellipse((round(xs) - rr, y - rr, round(xs) + rr, y + rr),
+                                   outline=_mix(c["bg"], col, 0.85), width=lw_)
+                    sess_tags.append((lv, y, col, xs))
+
+        # candles
+        body = slot * 0.68
+        bw = max(1, int(body))
+        if bw >= 3 and bw % 2 == 0:
+            bw -= 1                          # odd width keeps the wick centred
+        wick = max(1, round(s)) if slot >= 3 else 1
+        opens, highs, lows, closes = rates["open"], rates["high"], rates["low"], rates["close"]
+        for i in range(i0, i1):
+            o, h, l, cl = float(opens[i]), float(highs[i]), float(lows[i]), float(closes[i])
+            if i == n - 1:
+                cl = last_px                 # live candle follows the tick
+                h, l = max(h, cl), min(l, cl)
+            col = c["up"] if cl > o else c["down"] if cl < o else c["flat"]
+            x = round(xc(i))
+            yh, yl = round(yp(h)), round(yp(l))
+            ld.rectangle((x - wick // 2, yh, x - wick // 2 + wick - 1, max(yl, yh)), fill=col)
+            if bw >= 2:
+                top, bot = round(yp(max(o, cl))), round(yp(min(o, cl)))
+                ld.rectangle((x - bw // 2, top, x - bw // 2 + bw - 1, max(bot, top + 1)),
+                             fill=col)
+
+        # S/R: a mark on every test candle, and a tag with the test count
+        used_sr = []
+        for kind, y0, y1, tests, col in sr_draw:
+            mark = _mix(c["bg"], col, 0.9)
+            mr = max(2, round(2.2 * s))
+            for i in tests:
+                x = xc(i)
+                if 0 <= x <= cw:
+                    # a small triangle pointing back into the zone at the rejection
+                    yy = max(0, y0) - mr - 1 if kind == "res" else min(ch, y1) + mr + 1
+                    tip = (yy + mr) if kind == "res" else (yy - mr)
+                    base = yy - mr if kind == "res" else yy + mr
+                    ld.polygon([(x - mr, base), (x + mr, base), (x, tip)], fill=mark)
+            text = f"{'R' if kind == 'res' else 'S'} · {len(tests)} tests"
+            tw_ = self.f_small.getlength(text) + round(10 * s)
+            th_ = round(13 * s)
+            cy_ = min(max((max(0, y0) + min(ch, y1)) / 2, th_ / 2), ch - th_ / 2)
+            if any(abs(cy_ - u) < th_ + 2 for u in used_sr):
+                continue
+            used_sr.append(cy_)
+            rect = (round(4 * s), round(cy_ - th_ / 2), round(4 * s + tw_), round(cy_ + th_ / 2))
+            self._paste_pill(layer, rect, _mix(c["bg"], col, 0.85), 4)
+            ld.text(((rect[0] + rect[2]) / 2, cy_), text, font=self.f_small,
+                    fill=(255, 255, 255), anchor="mm")
+
+        # OB / FVG tags at the start of each box: what it is and its liquidity
+        taken = []
+        th_ = round(13 * s)
+        for z, xl, yt, yb, col in sorted(smc_draw, key=lambda t: t[0]["kind"] != "ob"):
+            how = "swept" if z["conf"] == "sweep" else "near"
+            text = f"{'OB' if z['kind'] == 'ob' else 'FVG'} · {how} {z['liq'].upper()}"
+            tw_ = self.f_small.getlength(text) + round(10 * s)
+            # keep clear of the BSL/SSL tags along the right edge
+            x0_ = max(0, min(xl + round(4 * s), cw - tw_ - round(28 * s)))
+            if yb - yt >= th_ + 2:
+                cy_ = (yt + yb) / 2                  # inside a tall enough box
+            elif z["side"] == "bull":
+                cy_ = yb + th_ / 2 + 1               # under a thin bullish box
+            else:
+                cy_ = yt - th_ / 2 - 1               # over a thin bearish box
+            cy_ = min(max(cy_, th_ / 2), ch - th_ / 2)
+            rect = (round(x0_), round(cy_ - th_ / 2), round(x0_ + tw_), round(cy_ + th_ / 2))
+            if any(rect[0] < r[2] + 2 and r[0] < rect[2] + 2 and rect[1] < r[3] + 1
+                   and r[1] < rect[3] + 1 for r in taken):
+                continue
+            taken.append(rect)
+            self._paste_pill(layer, rect, _mix(c["bg"], col, 0.9 if not z["touched"] else 0.65), 4)
+            ld.text(((rect[0] + rect[2]) / 2, cy_), text, font=self.f_small,
+                    fill=(255, 255, 255), anchor="mm")
+
+        # BSL / SSL tags at the right end of resting levels (no overlapping tags)
+        used = []
+        lab_h = round(10 * s)
+        for kind, y, col in sorted(liq_labels, key=lambda t: t[1]):
+            # BSL above its line, SSL below, unless that would leave the chart
+            above = (kind == "bsl") if lab_h <= y <= ch - lab_h else y > lab_h
+            ty_ = y - round(2 * s) if above else y + round(2 * s)
+            if any(abs(ty_ - u) < 11 * s for u in used):
+                continue
+            used.append(ty_)
+            ld.text((cw - round(4 * s), ty_), kind.upper(), font=self.f_small, fill=col,
+                    anchor="rb" if above else "rt")
+
+        # session-liquidity tags: "London High · BSL" left of the BSL/SSL
+        # labels for untaken levels, "Asia Low · swept" just after the sweep.
+        # Highs sit above their line, lows below; tags never overlap.
+        th_ = round(13 * s)
+        now_ = time.time()
+        at = {id(t[0]): t[1:] for t in sess_tags}
+        groups = SL.group([t[0] for t in sess_tags], (hi - lo) / max(1, ch))  # same pixel row
+        for grp in sorted(groups, key=lambda g: g[0].swept is not None):
+            lv = grp[0]
+            y, col, xs = at[id(lv)]
+            text = SL.label_for(grp, now_)
+            tw_ = self.f_small.getlength(text) + round(10 * s)
+            above = lv.high if th_ + 2 <= y <= ch - th_ - 2 else y > th_ + 2
+            cy_ = y - th_ / 2 - round(2 * s) if above else y + th_ / 2 + round(2 * s)
+            if xs is None:
+                x1_ = cw - round(34 * s)
+                x0_ = x1_ - tw_
+            else:
+                x0_ = min(max(xs + round(6 * s), 2), cw - tw_ - round(34 * s))
+                x1_ = x0_ + tw_
+            rect = (round(x0_), round(cy_ - th_ / 2), round(x1_), round(cy_ + th_ / 2))
+            if rect[0] < 0 or any(rect[0] < r[2] + 2 and r[0] < rect[2] + 2
+                                  and rect[1] < r[3] + 1 and r[1] < rect[3] + 1 for r in taken):
+                continue
+            taken.append(rect)
+            swept = xs is not None
+            self._paste_pill(layer, rect, _mix(c["bg"], col, 0.35 if swept else 0.85), 4)
+            ld.text(((rect[0] + rect[2]) / 2, cy_), text, font=self.f_small,
+                    fill=(_mix(c["bg"], col, 0.95) if swept else
+                          c["bg"] if lv.key == "pd" else (255, 255, 255)), anchor="mm")
+
+        # spike markers: a bolt at the top of each marked candle, and the
+        # recurring stats of the hovered spike candle
+        bh = round(8 * s)
+        for x in spike_marks:
+            if 0 <= x <= cw:
+                _bolt(ld, x - bh * 0.35, round(3 * s) + bh / 2, bh, c["spike"])
+        if hover_spike is not None:
+            text = hover_spike.summary(self.fmt)
+            tw_ = self.f_small.getlength(text) + round(14 * s)
+            th_ = round(15 * s)
+            x0_ = min(max(xc(hover_i) - tw_ / 2, 2), cw - tw_ - 2)
+            # top of the plot, unless the hovered candle reaches up there
+            k_ = hover_i
+            top_y = yp(max(float(highs[k_]), last_px if k_ == n - 1 else float(highs[k_])))
+            y_ = round(14 * s) if top_y > 14 * s + th_ + 4 else round(ch - th_ - 6 * s)
+            rect = (round(x0_), y_, round(x0_ + tw_), y_ + th_)
+            self._paste_pill(layer, rect, c["spike"], 5)
+            ld.text(((rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2), text, font=self.f_small,
+                    fill=c["spike_fg"], anchor="mm")
+
+        # live price line
+        ly = yp(last_px)
+        live_visible = 0 <= ly <= ch
+        if live_visible:
+            dash, gap = round(4 * s), round(3 * s)
+            self._dashed(ld, 0, ly, cw + 1, c["live_line"], dash + 1, max(0, gap - 1))
+
+        # crosshair lines
+        if cross:
+            py = ptr[1] - cy0
+            self._dotted_h(ld, py, 0, cw, c["cross"])
+            vx = round(xc(hover_i)) if hover_i is not None else ptr[0] - cx0
+            self._dotted_v(ld, vx, 0, ch, c["cross"])
+
+        img.paste(layer, (cx0, cy0))
+
+        # price axis -----------------------------------------------------------
+        if self.hover_axis or (self.drag and self.drag[0] == "axis"):
+            d.rectangle((cx1 + 1, cy0, W - 1, cy1), fill=c["axis_hover"])
+        tag_h = round(18 * s)
+        tag_x0, tag_x1 = cx1 + round(6 * s), W - p + round(4 * s)
+        cross_tag = None
+        # TradingView-style: time until the live candle closes, under its price
+        countdown = self._countdown()
+        cd_h = round(12 * s) if countdown else 0
+        ty = min(max(cy0 + ly, cy0 + tag_h / 2), cy1 - tag_h / 2 - cd_h)   # pinned to the edge
+        live_tag = (tag_x0, ty - tag_h / 2, tag_x1, ty + tag_h / 2 + cd_h)
+        if cross:
+            cy = ptr[1]
+            cross_tag = (tag_x0, cy - tag_h / 2, tag_x1, cy + tag_h / 2)
+        for price, y in grid_prices:
+            yy = cy0 + y
+            if any(t and t[1] - 8 * s <= yy <= t[3] + 8 * s for t in (live_tag, cross_tag)):
+                continue
+            d.text((cx1 + round(10 * s), yy), f"{price:,.{dec}f}", font=self.f_axis,
+                   fill=c["faint"], anchor="lm")
+
+        last_open = float(opens[-1])
+        live_col = c["up"] if last_px >= last_open else c["down"]
+        covered = cross_tag and cross_tag[1] < live_tag[3] and live_tag[1] < cross_tag[3]
+        self._paste_pill(img, live_tag, live_col)
+        if not covered:
+            tx = (live_tag[0] + live_tag[2]) / 2
+            d.text((tx, ty), self.fmt(last_px), font=self.f_tag, fill=(255, 255, 255),
+                   anchor="mm")
+            if countdown:
+                soft = tuple(round(255 * 0.82 + v * 0.18) for v in live_col)
+                d.text((tx, ty + tag_h / 2 + cd_h / 2 - round(2 * s)), countdown,
+                       font=self.f_cd, fill=soft, anchor="mm")
+        if cross:
+            price = hi - (ptr[1] - cy0) / ch * (hi - lo)
+            self._paste_pill(img, cross_tag, c["cross_tag"])
+            d.text(((cross_tag[0] + cross_tag[2]) / 2, (cross_tag[1] + cross_tag[3]) / 2),
+                   self.fmt(price), font=self.f_tag, fill=c["cross_fg"], anchor="mm")
+
+        # AUTO price-scale toggle
+        on = v.auto
+        self._paste_pill(img, self.auto_rect, c["tab_on"] if on else c["track"], 4)
+        d.text(((self.auto_rect[0] + self.auto_rect[2]) / 2,
+                (self.auto_rect[1] + self.auto_rect[3]) / 2), "AUTO", font=self.f_small,
+               fill=c["tab_on_fg"] if on else c["dim"], anchor="mm")
+
+        # time axis --------------------------------------------------------------
+        time_tag = None
+        if cross and hover_i is not None:
+            dt = server_time(times[hover_i])
+            text = (dt.strftime("%a %d %b %Y") if self.tf == "1D" else
+                    f"{dt:%a %d %b}  {clock(dt)}")
+            tw = self.f_tag.getlength(text) + round(14 * s)
+            xx = min(max(cx0 + round(xc(hover_i)), cx0 + tw / 2), cx1 - tw / 2)
+            time_tag = (text, xx, (xx - tw / 2, self.time_y - round(3 * s), xx + tw / 2,
+                                   self.time_y + round(15 * s)))
+        for i, x, t in time_marks:
+            dt = server_time(t)
+            if every is None:
+                text = dt.strftime("%Y" if dt.month == 1 else "%b")
+            elif every >= 86400 or (dt.hour, dt.minute) == (0, 0):
+                text = dt.strftime("%d %b")
+            else:
+                text = clock(dt)
+            half = self.f_axis.getlength(text) / 2
+            xx = cx0 + x
+            if xx - half < cx0 or xx + half > cx1:
+                continue
+            if time_tag and xx + half > time_tag[2][0] - 4 * s and xx - half < time_tag[2][2] + 4 * s:
+                continue
+            d.text((xx, self.time_y), text, font=self.f_axis, fill=c["faint"], anchor="mt")
+        if time_tag:
+            text, xx, rect = time_tag
+            self._paste_pill(img, rect, c["cross_tag"])
+            d.text((xx, (rect[1] + rect[3]) / 2), text, font=self.f_tag,
+                   fill=c["cross_fg"], anchor="mm")
+
+        # footer: OHLC of hovered (or live) candle --------------------------------
+        d.line((p, self.sep_y, W - p, self.sep_y), fill=c["grid"])
+        k = hover_i if hover_i is not None else n - 1
+        o, h, l, cl = (float(opens[k]), float(highs[k]), float(lows[k]), float(closes[k]))
+        if k == n - 1:
+            cl = last_px
+            h, l = max(h, cl), min(l, cl)
+        col = c["up"] if cl >= o else c["down"]
+        x = p
+        fy = self.footer_y
+        for key, val in (("O", o), ("H", h), ("L", l), ("C", cl)):
+            d.text((x, fy), key, font=self.f_ohlc_k, fill=c["dim"], anchor="lm")
+            x += round(12 * s)
+            txt = self.fmt(val)
+            d.text((x, fy), txt, font=self.f_ohlc_v, fill=col, anchor="lm")
+            x += self.f_ohlc_v.getlength(txt) + round(12 * s)
+        up = self.spikes.upcoming() if self.spikes and self.spikes.spikes else None
+        if up:
+            self._spike_pill(img, d, up, x)
+            return img
+        self.spike_rect = (0, 0, 0, 0)
+        bars = max(1, round(v.count))
+        right = f"{bars} candles"
+        if k != n - 1:
+            dt = server_time(times[k])
+            right = (dt.strftime("%d %b %Y") if self.tf == "1D" else
+                     f"{dt:%d %b}  {clock(dt)}")
+        d.text((W - p, fy), right, font=self.f_ohlc_k, fill=c["dim"], anchor="rm")
+        return img
+
+    def _spike_pill(self, img, d, up, left_limit):
+        """Footer countdown to the next spike time; it doubles as the marker toggle.
+
+        Amber tint while counting down, solid amber in the last WARN_S seconds
+        and while the spike runs, grey when the markers are off.
+        """
+        c, s = self.c, self.s
+        sp, sec = up
+        hot = sec <= WARN_S
+        when = "now" if sec <= 0 else f"in {countdown(sec)}"
+        bh, pad = round(9 * s), round(8 * s)
+        font = self.f_ohlc_v
+        text = f"Spike {sp.label()}  {when}"
+        room = self.W - self.pad - left_limit - round(6 * s)
+        if bh + pad * 3 + font.getlength(text) > room:
+            text = when                                   # narrow: just the countdown
+        w = round(bh + pad * 2.6 + font.getlength(text))
+        h = round(20 * s)
+        fy = self.footer_y
+        rect = (self.W - self.pad - w + round(4 * s), round(fy - h / 2),
+                self.W - self.pad + round(4 * s), round(fy + h / 2))
+        self.spike_rect = rect
+        if hot and self.spike_on:
+            bg, fg, bolt = c["spike"], c["spike_fg"], c["spike_fg"]
+        elif self.spike_on:
+            bg = _mix(c["bg"], c["spike"], 0.24 if self.hover_spike else 0.14)
+            fg, bolt = c["spike"], c["spike"]
+        else:
+            bg = c["tab_hover"] if self.hover_spike else c["track"]
+            fg, bolt = c["dim"], c["faint"]
+        self._paste_pill(img, rect, bg, 6)
+        _bolt(d, rect[0] + pad * 0.8, fy, bh, bolt)
+        d.text((rect[0] + pad * 0.8 + bh * 0.7 + round(5 * s), fy), text, font=font, fill=fg,
+               anchor="lm")
