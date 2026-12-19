@@ -32,12 +32,17 @@ def _hex(c):
 
 
 class Item:
-    def __init__(self, label, action, icon="", toggle=None, danger=False):
+    def __init__(self, label, action, icon="", toggle=None, danger=False,
+                 choices=None, choice=None):
         self.label = label
         self.action = action
         self.icon = icon            # Segoe Fluent / MDL2 glyph
         self.toggle = toggle        # callable -> bool for an on/off switch, or None
         self.danger = danger
+        # A segmented choice instead of a switch: choices = ((key, label), ...),
+        # choice() -> the selected key, action(key) when another one is picked.
+        self.choices = choices
+        self.choice = choice
 
 
 SEPARATOR = None
@@ -47,17 +52,9 @@ class ContextMenu:
     def __init__(self, root, scale, light):
         self.root = root
         self.s = scale
-        self.light = light
-        c = dict(LIGHT if light else DARK)
-        c.update({
-            "menu_bg": (249, 249, 249) if light else (44, 44, 44),
-            "hover": (234, 234, 234) if light else (61, 61, 61),
-            "sep": (226, 226, 226) if light else (62, 62, 62),
-            "danger": (196, 43, 28) if light else (255, 120, 110),
-            "switch_off": (138, 138, 138) if light else (160, 160, 160),
-        })
-        self.c = c
         self.win = None
+        self.seg_rects = {}
+        self._palette(light)
         s = scale
         self.W = round(252 * s)
         self.pad = round(5 * s)
@@ -67,11 +64,38 @@ class ContextMenu:
         self.f_head = _font("seguisb.ttf", round(10 * s))
         self.f_sub = _font("segoeui.ttf", round(8.5 * s))
         self.f_icon = _font(ICON_FONT, round(11 * s))
+        self.f_seg = _font("seguisb.ttf", round(8.5 * s))
+
+    def _palette(self, light):
+        self.light = light
+        c = dict(LIGHT if light else DARK)
+        c.update({
+            "menu_bg": (249, 249, 249) if light else (44, 44, 44),
+            "hover": (234, 234, 234) if light else (61, 61, 61),
+            "sep": (226, 226, 226) if light else (62, 62, 62),
+            "danger": (196, 43, 28) if light else (255, 120, 110),
+            "switch_off": (138, 138, 138) if light else (160, 160, 160),
+            "seg_track": (226, 226, 226) if light else (72, 72, 72),
+        })
+        self.c = c
 
     # public ------------------------------------------------------------------
     @property
     def is_open(self):
         return self.win is not None
+
+    def set_theme(self, light):
+        """Switch Day/Night live, also while the menu is open (its own
+        Theme choice re-themes the menu under the pointer)."""
+        if light == self.light:
+            return
+        self._palette(light)
+        if self.win is not None:
+            bg = _hex(self.c["menu_bg"])
+            self.win.configure(bg=bg)
+            self.label.config(bg=bg)
+            self._style_window()
+            self._redraw()
 
     def open(self, x, y, items, header=None, badge=None):
         """items: list of Item or SEPARATOR. header: (title, subtitle)."""
@@ -105,6 +129,8 @@ class ContextMenu:
         self.win.bind("<Escape>", lambda e: self.close())
         self.win.bind("<Up>", lambda e: self._move(-1))
         self.win.bind("<Down>", lambda e: self._move(1))
+        self.win.bind("<Left>", lambda e: self._step_choice(-1))
+        self.win.bind("<Right>", lambda e: self._step_choice(1))
         self.win.bind("<Return>", lambda e: self._activate(self.hover))
         self.win.bind("<space>", lambda e: self._activate(self.hover))
 
@@ -229,12 +255,39 @@ class ContextMenu:
             self._set_hover(idx[(idx.index(self.hover) + step) % len(idx)])
 
     def _on_click(self, e):
-        self._activate(self._index_at(e.x, e.y))
+        self._activate(self._index_at(e.x, e.y), e.x)
 
-    def _activate(self, i):
+    def _step_choice(self, step):
+        """Left/Right on a segmented choice row."""
+        i = self.hover
+        if i is None or self.items[i] is SEPARATOR or not self.items[i].choices:
+            return
+        it = self.items[i]
+        keys = [k for k, _ in it.choices]
+        cur = it.choice()
+        j = keys.index(cur) + step if cur in keys else 0
+        if 0 <= j < len(keys):
+            it.action(keys[j])
+            self._redraw()
+
+    def _activate(self, i, x=None):
         if i is None or self.items[i] is SEPARATOR:
             return
         it = self.items[i]
+        if it.choices:
+            # a click picks the segment under the pointer, elsewhere on the row
+            # (or Enter) the next one; the menu stays open, like the switches
+            keys = [k for k, _ in it.choices]
+            pick = None
+            if x is not None:
+                pick = next((k for k, r in self.seg_rects.get(i, ()) if r[0] <= x <= r[2]), None)
+            if pick is None:
+                cur = it.choice()
+                pick = keys[(keys.index(cur) + 1) % len(keys)] if cur in keys else keys[0]
+            if pick != it.choice():
+                it.action(pick)
+            self._redraw()
+            return
         if it.toggle is not None:
             it.action()                       # switches stay open, like Windows settings
             self._redraw()
@@ -272,6 +325,30 @@ class ContextMenu:
         d.ellipse((knob[0] - kr, knob[1] - kr, knob[0] + kr, knob[1] + kr), fill=kc)
         sprite = big.resize((w, h), Image.LANCZOS)
         img.paste(sprite, (round(x - w), round(y - h / 2)), sprite)
+
+    def _segmented(self, img, right, cy, it, row_bg):
+        """Compact segmented control, right edge at `right`; returns the
+        segments' (key, rect) for hit-testing."""
+        c, s = self.c, self.s
+        h, pad = round(22 * s), round(2 * s)
+        widths = [round(self.f_seg.getlength(lbl) + 16 * s) for _, lbl in it.choices]
+        x0 = round(right - sum(widths) - 2 * pad)
+        y0 = round(cy - h / 2)
+        track = self._pill((sum(widths) + 2 * pad, h), c["seg_track"], round(6 * s), row_bg)
+        img.paste(track, (x0, y0))
+        d = ImageDraw.Draw(img)
+        cur = it.choice()
+        rects, x = [], x0 + pad
+        for (key, lbl), w in zip(it.choices, widths):
+            r = (x, y0 + pad, x + w, y0 + h - pad)
+            if key == cur:
+                pill = self._pill((w, h - 2 * pad), c["tab_on"], round(5 * s), c["seg_track"])
+                img.paste(pill, (r[0], r[1]))
+            d.text(((r[0] + r[2]) / 2, cy), lbl, font=self.f_seg, anchor="mm",
+                   fill=c["tab_on_fg"] if key == cur else c["fg"])
+            rects.append((key, r))
+            x += w
+        return rects
 
     def _redraw(self):
         if self.win is None:
@@ -321,6 +398,9 @@ class ContextMenu:
             d.text((x0 + round(40 * s), cy), it.label, font=self.f_item, fill=col, anchor="lm")
             if it.toggle is not None:
                 self._switch(img, x1 - round(10 * s), cy, it.toggle())
+            elif it.choices:
+                self.seg_rects[i] = self._segmented(img, x1 - round(8 * s), cy, it,
+                                                    c["hover"] if i == self.hover else c["menu_bg"])
 
         self.photo = ImageTk.PhotoImage(img)
         self.label.config(image=self.photo)

@@ -6,6 +6,12 @@ Forex Insight is a Windows taskbar app. A small price chip sits on the taskbar a
 
 The owner trades gold (broker symbol `XAUUSDm` on Exness, server time = UTC+0) and lives in Pakistan (PKT = UTC+5). Times shown in the UI are Pakistan time. They want features "implemented professionally": verify them against live MT5 data, and keep the visual polish consistent with what already exists.
 
+> **After every code change, also update the owner's installed copy.** The owner uses the installed app (Start menu / Windows search opens `Installed Software\ForexInsight.exe`), not the source. Once a change is verified, rebuild and reinstall, then confirm the new exe is running:
+> 1. `powershell -ExecutionPolicy Bypass -File Code\build\build.ps1` (about 25 minutes on this ARM VM)
+> 2. `powershell -ExecutionPolicy Bypass -File Code\build\reinstall.ps1`: it stops the app, installs silently over it with settings kept, and the installer restarts it.
+>
+> Run both in a Terminal-panel tab (`run_in_terminal`), not the sandboxed shell: the installer writes HKCU and the Start menu. Raise `APP_VERSION` for user-visible features. This only updates this PC; publishing to users is a separate step that needs the owner's go-ahead.
+
 ## Layout
 
 ```
@@ -29,9 +35,11 @@ forex-insight/
 | `mql5/ForexInsightCalendar.mq5` | Optional MT5 service that exports MT5's calendar to the common Files folder (a fallback only) |
 | `updater.py` | Auto-update: `latest.json` → download → SHA-256 check → silent install |
 | `symbols.py`, `symbol_picker.py` | Broker symbol catalogue and the Change pair window |
-| `context_menu.py` | Custom-drawn right-click menu (Item, toggles) |
+| `context_menu.py` | Custom-drawn right-click menu (Item: actions, toggles and segmented `choices`) |
+| `theme.py` | Day/Night setting: `cfg["theme"]` = auto / day / night, `is_light(cfg)`, Windows mode readers |
 | `onboarding.py`, `mt5_detect.py`, `splash.py` | First-run wizard, MT5 detection, splash |
 | `build/build.ps1`, `build/setup.iss`, `build/publish.ps1` | Build the exe and installer; publish to the server |
+| `build/reinstall.ps1`, `build/python.ps1` | Update this PC's installed copy; find the x64 Python for the build scripts |
 
 ## How the chart works (`chart_popup.py`)
 
@@ -57,7 +65,30 @@ forex-insight/
     - A zone only shows with liquidity confluence: **sweep** when the opposite pool was taken within the 5 candles before, or **near** when a resting pool is within 1 ATR.
   - **Session H/L** (`chart_session_liq`, on by default): `session_liquidity.compute(m5, d1, offset)`, refreshed every 20 s. Levels at the same price are grouped into one tag.
   - **Spike markers** (`chart_spikes`): amber bands with ⚡ on spike minutes, plus a footer countdown pill that doubles as the toggle.
+- **Weekends / closed markets.**
+  - `sessions.market_open()` covers the weekly close (Friday 17:00 to Sunday 17:00 New York).
+  - `sessions.feed_closed(tick_utc)` means no tick for 10 minutes: weekends, holidays and daily breaks, for any symbol.
+  - `SpikeClock.upcoming()` skips spikes while `market_open` is False, unless the symbol trades at weekends. `weekends` is detected from Saturday candles in **server** time, so it doesn't depend on the offset.
+  - The chip shows "Closed", the chart header names the broker day ("Friday · closed"), the spike pill shows the day and time when more than 12 h away, and the Sessions axis and News status respect the closure.
+  - **Tick times are server time:** subtract `server_offset()` before comparing them with `time.time()`. The chip's stale check once forgot this.
 - **Broker time.** MT5 candle times are server time. The module-global `_server_offset` (server minus UTC, learned from live ticks in `learn_offset()` and saved as `cfg["server_utc_offset"]`) converts them: `utc = server_time - _server_offset`.
+  - **`learn_offset()` must never trust a frozen tick.** Its age grows all weekend and lands near a half-hour multiple every 30 minutes. The old rule accepted that and saved −10.5 h on the owner's PC, which shifted the spikes, the session H/L and the candle times.
+  - Now, with the market open, it learns only from a tick that has just arrived (same symbol, new time, within 90 s of a half-hour offset).
+  - At the weekend it judges a tick that has been frozen for a minute, once, against `sessions.last_close()`. It accepts it only if the tick was printed in the last 15 minutes before the close, and that repairs a bad saved offset.
+
+## Day / Night theme
+
+- **The setting.** `cfg["theme"]` is `"auto"` (the default), `"day"` or `"night"`. `theme.is_light(cfg)` gives the palette; Auto reads Windows' `AppsUseLightTheme`. Users switch it with **Theme: Auto · Day · Night** in the right-click menu (a segmented `Item(choices=...)`), or with the sun/moon button in the chart header (`win_rects` key `"theme"`), which switches to the opposite of what is showing.
+- **Live switching.** `TaskbarWidget.set_theme(mode)` saves the setting and calls `apply_theme()`, which re-themes everything open:
+  - `ChartPopup.set_theme(light)` swaps `self.c` between `LIGHT` and `DARK`, clears `_base_key` and restyles the window: the flyout border, or the title bar via DWM attributes plus `SWP_FRAMECHANGED`, so it repaints at once.
+  - `ContextMenu.set_theme`.
+  - `Updater.light`.
+  - The Change pair window is rebuilt with its query and position kept.
+
+  `keep_on_top()` also calls `apply_theme()` about once a second, which is how Auto follows Windows.
+- **Palettes.** All theme colours live in `chart_popup.LIGHT` / `DARK`; `popup_views`, `context_menu`, `symbol_picker` and `updater` build on them. Cached sprites (`_pill`, `_icons`) are keyed by colour, and `FastDraw` caches only masks, so a switch needs no cache flush beyond `_base`. **Never hard-code a UI colour outside these palettes.** White text on coloured tags is fine in both themes.
+- **`splash.py` and `onboarding.py`** pick their palette at start from the same setting. `onboarding` sets module globals via `_use_palette()` from its `DAY` / `NIGHT` dicts.
+- **The taskbar chip is deliberately not themed.** `widget.Theme` follows the luminance of the sampled taskbar background (`sample_bg`), so the chip always contrasts with the taskbar it sits on.
 
 ## Hard-won gotchas
 
@@ -72,7 +103,8 @@ forex-insight/
 
 ## Running, testing, verifying
 
-- **Run from source:** `Code\run.bat`, or `python main.py` from `Code`. Add `--setup` to rerun the wizard. You must restart the app (stop the old process first) to see changes. Python is at `C:\Users\Muhammad Mustajab\AppData\Local\Programs\Python\Python311\python.exe`.
+- **Run from source:** `Code\run.bat`, or `python main.py` from `Code`. Add `--setup` to rerun the wizard. You must restart the app (stop the old process first) to see changes. Python is at `C:\Users\Mustajab\AppData\Local\Programs\Python\Python311\python.exe`.
+- **This PC is Windows 11 on ARM64 (a VM).** Python must be the **x64** build (`winget install Python.Python.3.11 --architecture x64`): the `MetaTrader5` package only ships `win_amd64` wheels, and the app ships as x64 anyway. It runs under emulation. `build\python.ps1` finds that Python for the build scripts, ignoring PATH and the Microsoft Store `python` alias; set `FOREX_INSIGHT_PYTHON` to override it. Inno Setup is at `%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe`. MT5 is at `C:\Program Files\MetaTrader 5`.
 - **Verify drawing offline.** Write a scratch script that builds `ChartPopup(None, feed, cfg, scale, light, fmt, get_tick, ...)` with a `SimpleNamespace` feed, sets `p.rates = mt5.copy_rates_from_pos(...)`, then calls `p.render().save(...)`, and look at the PNG. For other sizes: `p._resize_views(W); p.state = "window"; p._layout(W, H)`. Patch `save_config` to a no-op in tests.
 - **Verify window behaviour** with a real `tk.Tk()` root, after `set_dpi_aware()`. Drive `_show()`, `toggle_max()`, `win.state(...)` and `toggle_full()` with `root.after` steps, read `winfo_*` and window styles, and use `ImageGrab` for screenshots. The owner has 2 monitors: the primary at 1920×1200 and a second to its left at 1920×1080. Display scale is 150%.
 - **Performance budget** at 1920×1128: about 9 ms to render and about 4.5 ms for the DIB, so 60 fps. Profile with `cProfile` before adding per-frame work. Cache anything derived from candles by a key such as `(tf, len, last time)`.
@@ -80,11 +112,11 @@ forex-insight/
 ## Build, install, release
 
 - **Build:** `powershell -ExecutionPolicy Bypass -File Code\build\build.ps1` → `Installer\ForexInsight-Setup-<APP_VERSION>.exe`. New modules are picked up automatically through imports; check `%TEMP%\ForexInsightBuild\work\ForexInsight\PYZ-00.toc` if in doubt.
-- **Reinstall the owner's copy** after a build, so Windows search opens the new version:
+- **Reinstall the owner's copy** after a build, so Windows search opens the new version. `build\reinstall.ps1` does all of this. By hand:
   1. Stop `ForexInsight.exe`.
-  2. Run the setup with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="E:\Project Workspace\Learn\forex-insight\Installed Software"` and wait only for the installer process (`$p.WaitForExit()`), not `Start-Process -Wait`. That also waits for the app the installer launches, and hangs.
+  2. Run the setup with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="C:\Github Projects\forexinsight\Installed Software"` and wait only for the installer process (`$p.WaitForExit()`), not `Start-Process -Wait`. That also waits for the app the installer launches, and hangs.
 - **Release to users:** bump `APP_VERSION` in `common.py`, then run `build\publish.ps1 -Notes "..." -Server ubuntu@<ip> -Key <pem>`. It uploads the installer first and `latest.json` last. Installed apps (1.1.0 and later) update themselves silently within 6 hours. Never overwrite an installer version that `latest.json` already references; bump the version instead.
-- **Status:** version 1.2.0 is built and installed on the owner's machine but **not published**. The live server still serves 1.1.3. Publishing, and any upload, needs the owner's go-ahead.
+- **Status (2026-12-19):** nothing has been uploaded yet. The owner says the server and the website download link are not set up. `Installer\latest.json` (1.1.3) is only a local file from an earlier build run. Version 1.3.1 is built and installed on this PC, but **not published**. Publishing, and any upload, needs the owner's go-ahead.
 
 ## Feature history (in order)
 
@@ -93,3 +125,5 @@ forex-insight/
 3. **Sessions and News tabs.** News is USD-relevant for gold, today only.
 4. **Maximize/full screen**, then smooth rendering (frame coalescing, cached text/dashes, GDI blit), then the blink fix (`bg=""`), then instant hide when the pointer leaves the flyout.
 5. **Session H/L liquidity** with text tags, and the chart as a real, movable, minimizable window across monitors.
+6. **Day-open fix** (the chip's daily change is keyed on the broker's day), the build set up on this ARM PC, and the **Day / Night theme** (1.3.0).
+7. **Weekend-aware** (1.3.1): the broker offset is no longer learned from frozen weekend ticks; spikes, the chip, the chart header, the Sessions axis and the News status know when the market is closed.

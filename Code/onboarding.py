@@ -11,21 +11,33 @@ from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageTk
 
 import mt5_detect
+import theme
 from common import (APP_NAME, APP_VERSION, MT5_DOWNLOAD_URL, load_config,
                     resource_path, save_config, set_startup, startup_enabled)
 
-BG = "#202020"
-SIDEBAR = "#191919"
-CARD = "#2b2b2b"
-CARD_BORDER = "#363636"
-FG = "#f3f3f3"
-DIM = "#a3a3a3"
-ACCENT = "#e3b341"
-ACCENT_HOVER = "#f0c55a"
-ACCENT_FG = "#1d1600"
-GREEN = "#4ade80"
-RED = "#f87171"
-AMBER = "#fbbf24"
+# Day / Night palettes (theme.py); _use_palette() picks one before any widget
+# is built. Names are module globals so the code below reads them directly.
+NIGHT = dict(
+    BG="#202020", SIDEBAR="#191919", CARD="#2b2b2b", CARD_BORDER="#363636",
+    FG="#f3f3f3", DIM="#a3a3a3", FAINT="#6b6b6b",
+    ACCENT="#e3b341", ACCENT_HOVER="#f0c55a", ACCENT_FG="#1d1600", LINK="#e3b341",
+    BTN="#333333", BTN_HOVER="#3d3d3d", BTN_OFF="#3a3a3a", BTN_OFF_FG="#777777",
+    TROUGH="#3a3a3a", STEP="#333333", STEP_DONE="#2f4f3a",
+    GREEN="#4ade80", RED="#f87171", AMBER="#fbbf24",
+)
+DAY = dict(
+    BG="#f6f6f7", SIDEBAR="#ececee", CARD="#ffffff", CARD_BORDER="#e1e1e4",
+    FG="#1a1a1a", DIM="#5c5c63", FAINT="#9a9aa1",
+    ACCENT="#e3b341", ACCENT_HOVER="#edc25a", ACCENT_FG="#1d1600", LINK="#94660a",
+    BTN="#e6e6e9", BTN_HOVER="#dadade", BTN_OFF="#efeff1", BTN_OFF_FG="#a3a3a8",
+    TROUGH="#e1e1e4", STEP="#dfdfe3", STEP_DONE="#d7efdf",
+    GREEN="#13804a", RED="#c42b1c", AMBER="#a86200",
+)
+globals().update(NIGHT)
+
+
+def _use_palette(light):
+    globals().update(DAY if light else NIGHT)
 
 STEPS = ["MetaTrader 5", "Demo account", "Finish"]
 
@@ -46,11 +58,11 @@ class Button(tk.Label):
 
     def _paint(self, hover):
         if not self.enabled:
-            self.config(bg="#3a3a3a", fg="#777777", cursor="arrow")
+            self.config(bg=BTN_OFF, fg=BTN_OFF_FG, cursor="arrow")
         elif self.primary:
             self.config(bg=ACCENT_HOVER if hover else ACCENT, fg=ACCENT_FG, cursor="hand2")
         else:
-            self.config(bg="#3d3d3d" if hover else "#333333", fg=FG, cursor="hand2")
+            self.config(bg=BTN_HOVER if hover else BTN, fg=FG, cursor="hand2")
 
     def set_enabled(self, on):
         self.enabled = on
@@ -60,6 +72,7 @@ class Button(tk.Label):
 class Onboarding:
     def __init__(self):
         self.cfg = load_config()
+        _use_palette(theme.is_light(self.cfg))
         self.finished = False
         self.step = 0
         self.terminal = self.cfg.get("terminal_path") or ""
@@ -82,11 +95,12 @@ class Onboarding:
         y = (self.root.winfo_screenheight() - h) // 3
         self.root.geometry(f"{w}x{h}+{x}+{y}")
         self.root.protocol("WM_DELETE_WINDOW", self.cancel)
+        self._title_bar()
 
         style = ttk.Style(self.root)
         style.theme_use("clam")
-        style.configure("Gold.Horizontal.TProgressbar", troughcolor="#3a3a3a",
-                        background=ACCENT, bordercolor="#3a3a3a",
+        style.configure("Gold.Horizontal.TProgressbar", troughcolor=TROUGH,
+                        background=ACCENT, bordercolor=TROUGH,
                         lightcolor=ACCENT, darkcolor=ACCENT)
 
         self._build_sidebar()
@@ -106,6 +120,17 @@ class Onboarding:
 
         self.show_step(0)
 
+    def _title_bar(self):
+        """Dark title bar for Night (Windows 10 2004+ / 11)."""
+        try:
+            import ctypes
+            self.root.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            dark = ctypes.c_int(0 if BG == DAY["BG"] else 1)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), 4)
+        except Exception:
+            pass
+
     # layout -----------------------------------------------------------------
     def _build_sidebar(self):
         side = tk.Frame(self.root, bg=SIDEBAR, width=round(210 * self.s))
@@ -122,7 +147,9 @@ class Onboarding:
         tk.Label(side, text=APP_NAME, font=("Segoe UI Semibold", 13), bg=SIDEBAR,
                  fg=FG).pack(anchor="w", padx=round(22 * self.s))
         tk.Label(side, text="Live market prices on your taskbar", font=("Segoe UI", 9),
-                 bg=SIDEBAR, fg=DIM).pack(anchor="w", padx=round(22 * self.s))
+                 bg=SIDEBAR, fg=DIM, justify="left", anchor="w",
+                 wraplength=round(166 * self.s)).pack(anchor="w", fill="x",
+                                                      padx=round(22 * self.s))
 
         steps = tk.Frame(side, bg=SIDEBAR)
         steps.pack(anchor="w", padx=round(22 * self.s), pady=(round(36 * self.s), 0))
@@ -131,25 +158,25 @@ class Onboarding:
             row = tk.Frame(steps, bg=SIDEBAR)
             row.pack(anchor="w", pady=round(7 * self.s))
             dot = tk.Label(row, text=str(i + 1), width=2, font=("Segoe UI Semibold", 9),
-                           bg="#333333", fg=DIM)
+                           bg=STEP, fg=DIM)
             dot.pack(side="left")
             lbl = tk.Label(row, text=name, font=("Segoe UI", 10), bg=SIDEBAR, fg=DIM)
             lbl.pack(side="left", padx=(10, 0))
             self.step_rows.append((dot, lbl))
         tk.Label(side, text=f"v{APP_VERSION}", font=("Segoe UI", 8), bg=SIDEBAR,
-                 fg="#6b6b6b").pack(side="bottom", anchor="w",
+                 fg=FAINT).pack(side="bottom", anchor="w",
                                     padx=round(22 * self.s), pady=round(16 * self.s))
 
     def _paint_steps(self):
         for i, (dot, lbl) in enumerate(self.step_rows):
             if i < self.step:
-                dot.config(text="✓", bg="#2f4f3a", fg=GREEN)
+                dot.config(text="✓", bg=STEP_DONE, fg=GREEN)
                 lbl.config(fg=DIM, font=("Segoe UI", 10))
             elif i == self.step:
                 dot.config(text=str(i + 1), bg=ACCENT, fg=ACCENT_FG)
                 lbl.config(fg=FG, font=("Segoe UI Semibold", 10))
             else:
-                dot.config(text=str(i + 1), bg="#333333", fg=DIM)
+                dot.config(text=str(i + 1), bg=STEP, fg=DIM)
                 lbl.config(fg=DIM, font=("Segoe UI", 10))
 
     def _clear(self):
@@ -191,7 +218,7 @@ class Onboarding:
 
     def _link(self, parent, text, command):
         lbl = tk.Label(parent, text=text, font=("Segoe UI", 9, "underline"), bg=BG,
-                       fg=ACCENT, cursor="hand2")
+                       fg=LINK, cursor="hand2")
         lbl.bind("<Button-1>", lambda e: command())
         return lbl
 

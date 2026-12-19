@@ -28,6 +28,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageWin
 
 from common import resource_path, save_config
 import session_liquidity as SL
+import sessions as S
 from spikes import WARN_S, countdown
 
 MODES = (("chart", "Chart"), ("sessions", "Sessions"), ("news", "News"))
@@ -467,8 +468,10 @@ class View:
 
 class ChartPopup:
     def __init__(self, root, feed, cfg, scale, light, fmt, get_tick, on_tf_change,
-                 on_change_pair, spikes=None, news=None):
+                 on_change_pair, spikes=None, news=None, on_theme=None):
         self.root = root
+        self.on_theme = on_theme          # header sun/moon button: on_theme("day" / "night")
+        self._icons = {}
         self.news = news                  # NewsFeed: the week's economic calendar
         mode = cfg.get("popup_view", "chart")
         self.mode = mode if mode in dict(MODES) else "chart"
@@ -499,7 +502,9 @@ class ChartPopup:
         global _server_offset
         if isinstance(cfg.get("server_utc_offset"), int):
             _server_offset = cfg["server_utc_offset"]
-        self._last_tick_time = None
+        self._last_tick_time = None       # (symbol, tick time) seen by learn_offset
+        self._tick_seen = None            # (that key, when it was first seen)
+        self._close_checked = None        # frozen tick already judged as a closing tick
         self.liq_on = bool(cfg.get("chart_liquidity", False))
         self.hover_liq = False
         self.sess_on = bool(cfg.get("chart_session_liq", True))   # session highs/lows
@@ -553,6 +558,31 @@ class ChartPopup:
     def expanded(self):
         return self.state != "compact"
 
+    @property
+    def light(self):
+        return self.c is LIGHT
+
+    def set_theme(self, light):
+        """Switch Day/Night live: palette, the open flyout or window, its
+        title bar and border. Cached sprites are keyed by colour, so only the
+        static background has to be rebuilt."""
+        c = LIGHT if light else DARK
+        if c is self.c:
+            return
+        self.c = c
+        self._base_key = None
+        if self.win is None:
+            return
+        try:
+            self.win.configure(bg=_rgb_hex(c["bg"]))
+        except tk.TclError:
+            return
+        if self.state == "compact":
+            self._style_window()
+        else:
+            self._style_app_window()
+        self._redraw()
+
     def _layout(self, W, H):
         """Place every control for a W x H window. The header and the
         controls keep their size; the chart and the panes take the rest."""
@@ -571,11 +601,12 @@ class ChartPopup:
                           W - p, self.time_y + round(15 * s))
         self._base_key = None
 
-        # window buttons, top right. The flyout: full screen + open as a window.
-        # As a window Windows' own title bar has minimize/maximize/close, so
-        # only full screen; full screen (no title bar) adds close.
-        keys = {"compact": ["full", "max"], "window": ["full"],
-                "full": ["full", "close"]}[self.state]
+        # window buttons, top right: the Day/Night switch, then the flyout's
+        # full screen + open as a window. As a window Windows' own title bar
+        # has minimize/maximize/close, so only full screen; full screen (no
+        # title bar) adds close.
+        keys = {"compact": ["theme", "full", "max"], "window": ["theme", "full"],
+                "full": ["theme", "full", "close"]}[self.state]
         bw, bh, gap = round(28 * s), round(24 * s), round(2 * s)
         x1, y0 = W - p + round(6 * s), round(10 * s)
         self.win_rects = []
@@ -967,6 +998,9 @@ class ChartPopup:
             for attr, (r, g, b) in ((35, self.c["bg"]), (36, self.c["fg"]), (34, self.c["border"])):
                 col = ctypes.c_uint(r | (g << 8) | (b << 16))
                 dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(col), 4)
+            # repaint the title bar now (a live theme switch), not at the next activation
+            _U32.SetWindowPos(hwnd, None, 0, 0, 0, 0,
+                              0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)  # FRAMECHANGED
         except Exception:
             pass
 
@@ -1015,23 +1049,43 @@ class ChartPopup:
         self.refresh_job = self.root.after(delay, self._refresh)
 
     def learn_offset(self):
-        """Measure the broker's UTC offset from a tick that just arrived.
+        """Measure the broker's UTC offset (server time minus UTC).
 
-        A live tick's server time minus the real UTC clock is the offset
-        (rounded to the half hour). A tick counts as live if its time changed
-        since the last refresh, or if it already sits within a minute of a
-        half-hour offset. Stale ticks (market closed) are ignored.
+        Market open: from a tick that has just arrived (its time changed since
+        the last call, for the same symbol, and it sits within 90 s of a
+        half-hour offset), whose server time minus the real clock is the
+        offset. A frozen tick is never used: its age grows all weekend and
+        would pass a "near a half hour" test by chance every 30 minutes.
+
+        Weekend: the last tick was printed just before the weekly close
+        (Friday 17:00 New York), so its server time minus that close, rounded
+        to the half hour, is the offset; it repairs a wrong saved value.
         """
         global _server_offset
         tick = self.get_tick()
         t = tick and tick.get("time")
         if not t:
             return
-        prev, self._last_tick_time = self._last_tick_time, t
-        raw = t - time.time()
-        offset = round(raw / 1800) * 1800
-        live = (prev is not None and t != prev) or abs(raw - offset) < 60
-        if not live:
+        key = (self.feed.symbol, t)
+        prev, self._last_tick_time = self._last_tick_time, key
+        now = time.time()
+        if self._tick_seen is None or self._tick_seen[0] != key:
+            self._tick_seen = (key, now)              # when we first saw this tick
+        arrived = prev is not None and prev[0] == key[0] and prev[1] != t
+        if arrived:                                   # a live tick (any day: crypto too)
+            raw = t - now
+            offset = round(raw / 1800) * 1800
+            if abs(raw - offset) >= 90:
+                return
+        elif (not S.market_open(now) and now - self._tick_seen[1] >= 60
+              and self._close_checked != key):
+            # frozen for a minute over the weekend: judge it once as a closing tick
+            self._close_checked = key
+            raw = t - S.last_close(now)
+            offset = round(raw / 1800) * 1800
+            if not -15 * 60 <= raw - offset <= 2 * 60:   # printed in the last minutes
+                return
+        else:
             return
         if abs(offset) <= 14 * 3600 and offset != _server_offset:
             _server_offset = offset
@@ -1345,6 +1399,12 @@ class ChartPopup:
             if inside(r, e.x, e.y):
                 if key == "close":
                     self.hide()
+                elif key == "theme":
+                    target = "night" if self.light else "day"
+                    if self.on_theme is not None:
+                        self.on_theme(target)          # the widget re-themes everything
+                    else:
+                        self.set_theme(target == "day")
                 elif key == "max":
                     self.toggle_max()
                 else:
@@ -1546,7 +1606,13 @@ class ChartPopup:
             col = (255, 255, 255) if hover and key == "close" else c["fg"] if hover else c["dim"]
             cx, cy = (rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2
             r = round(4.5 * s)
-            if key == "close":
+            if key == "theme":
+                # the mode a click switches to: a moon by day, a sun at night
+                sz = round(14 * s)
+                mask = self._theme_icon("moon" if self.light else "sun", sz)
+                x0, y0 = round(cx - sz / 2), round(cy - sz / 2)
+                img.paste(col, (x0, y0, x0 + sz, y0 + sz), mask)
+            elif key == "close":
                 d.line((cx - r, cy - r, cx + r, cy + r), fill=col, width=lw)
                 d.line((cx - r, cy + r, cx + r, cy - r), fill=col, width=lw)
             elif key == "max":                     # open as a window: a window outline
@@ -1564,6 +1630,35 @@ class ChartPopup:
                                    fill=col, width=lw)
                         else:
                             d.line((x - sx * k, y, x, y, x, y - sy * k), fill=col, width=lw)
+
+    def _theme_icon(self, kind, size):
+        """Anti-aliased sun or crescent moon as an 'L' paste mask, cached."""
+        key = (kind, size)
+        m = self._icons.get(key)
+        if m is None:
+            SS = 4
+            n = size * SS
+            m = Image.new("L", (n, n), 0)
+            d = ImageDraw.Draw(m)
+            c = n / 2
+            if kind == "sun":
+                core = n * 0.21
+                d.ellipse((c - core, c - core, c + core, c + core), fill=255)
+                w = max(SS, round(n * 0.085))
+                for i in range(8):
+                    a = i * math.pi / 4
+                    r0, r1 = n * 0.34, n * 0.47
+                    d.line((c + r0 * math.cos(a), c + r0 * math.sin(a),
+                            c + r1 * math.cos(a), c + r1 * math.sin(a)), fill=255, width=w)
+            else:
+                r = n * 0.40
+                d.ellipse((c - r, c - r, c + r, c + r), fill=255)
+                ox, oy = n * 0.20, -n * 0.17          # bite out of the upper right
+                rb = r * 0.86
+                d.ellipse((c + ox - rb, c + oy - rb, c + ox + rb, c + oy + rb), fill=0)
+            m = m.resize((size, size), Image.LANCZOS)
+            self._icons[key] = m
+        return m
 
     def _draw_modes(self, img):
         """The Chart / Sessions / News switcher."""
@@ -1714,8 +1809,13 @@ class ChartPopup:
                    fill=c["fg"], anchor="rt")
             if tick.get("change") is not None:
                 col = c["up"] if tick["change"] >= 0 else c["down"]
+                # closed (weekend, holiday): the move belongs to the last
+                # session's broker day, so name that day instead of "today"
+                when = (f"{datetime.fromtimestamp(int(tick['time']), timezone.utc):%A} · closed"
+                        if S.feed_closed(tick.get("time") and tick["time"] - _server_offset)
+                        else "today")
                 d.text((W - p, round(39 * s)),
-                       f"{self.fmt(tick['change'], sign=True)}  ({tick['pct']:+.2f}%)  today",
+                       f"{self.fmt(tick['change'], sign=True)}  ({tick['pct']:+.2f}%)  {when}",
                        font=self.f_chg, fill=col, anchor="rt")
         else:
             d.text((px, round(16 * s)), "MT5 offline", font=self.f_chg,
@@ -2226,13 +2326,18 @@ class ChartPopup:
         c, s = self.c, self.s
         sp, sec = up
         hot = sec <= WARN_S
-        when = "now" if sec <= 0 else f"in {countdown(sec)}"
         bh, pad = round(9 * s), round(8 * s)
         font = self.f_ohlc_v
-        text = f"Spike {sp.label()}  {when}"
+        if sec > 12 * 3600:
+            # far off (over a weekend or a closed day): the day and time, not a long clock
+            day = datetime.fromtimestamp(time.time() + sec, S.PKT).strftime("%a")
+            text = short = f"Spike {day} {sp.label()}"
+        else:
+            when = "now" if sec <= 0 else f"in {countdown(sec)}"
+            text, short = f"Spike {sp.label()}  {when}", when
         room = self.W - self.pad - left_limit - round(6 * s)
         if bh + pad * 3 + font.getlength(text) > room:
-            text = when                                   # narrow: just the countdown
+            text = short                                  # narrow: just the countdown
         w = round(bh + pad * 2.6 + font.getlength(text))
         h = round(20 * s)
         fy = self.footer_y

@@ -152,6 +152,32 @@ def market_open(now=None):
     return True
 
 
+def last_close(now=None):
+    """The most recent weekly close (Friday 17:00 New York time) at or before
+    now, in UTC seconds."""
+    now = time.time() if now is None else now
+    ny = SESSIONS[3]
+    off = utc_offset(ny, now)
+    local = datetime.fromtimestamp(now + off, timezone.utc)
+    fri = (local - timedelta(days=(local.weekday() - 4) % 7)).replace(
+        hour=17, minute=0, second=0, microsecond=0)
+    if fri > local:
+        fri -= timedelta(days=7)
+    local_ts = fri.timestamp()
+    return local_ts - utc_offset(ny, local_ts - off)
+
+
+CLOSED_AFTER_S = 600    # no tick for this long: the symbol isn't trading now
+
+
+def feed_closed(tick_time, now=None):
+    """Whether a symbol is closed right now (weekend, holiday, daily break),
+    judged from its own last tick, so it is right for every market:
+    crypto trades on weekends, stocks close every evening."""
+    now = time.time() if now is None else now
+    return tick_time is not None and now - tick_time > CLOSED_AFTER_S
+
+
 def pk_clock(utc):
     """'6:00 PM' in Pakistan time."""
     dt = datetime.fromtimestamp(utc, PKT)

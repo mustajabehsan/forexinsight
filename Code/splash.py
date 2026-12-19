@@ -22,8 +22,9 @@ import tkinter as tk
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageTk
 
-from common import resource_path
-from widget import light_taskbar, system_scale
+import theme
+from common import load_config, resource_path
+from widget import system_scale
 
 FONT_DIR = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
 FRAME_MS = 15
@@ -79,7 +80,7 @@ def _with_alpha(img, a):
 class Splash:
     def __init__(self):
         self.s = s = system_scale()
-        self.c = LIGHT if light_taskbar() else DARK
+        self.c = LIGHT if theme.is_light(load_config()) else DARK
         self.W, self.H = round(520 * s), round(320 * s)
 
         logo = Image.open(resource_path("brand.png")).convert("RGBA")
