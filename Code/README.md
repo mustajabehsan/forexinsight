@@ -18,7 +18,7 @@ forex-insight/
 │   ├── main.py … widget.py    Python modules (see table below)
 │   ├── run.bat                Run from source (add --setup for the wizard)
 │   ├── requirements.txt
-│   ├── assets/                icon.ico, logo.png, brand.png (bundled into the app)
+│   ├── assets/                icon.ico, logo.png, brand.png (bundled into the app); logo.svg, logo-1024.png (brand mark, from build/make_assets.py)
 │   └── build/                 build.ps1, publish.ps1, setup.iss, make_assets.py, artwork/
 └── Installed Software/        YOUR INSTALLED COPY, created by the setup
     └── ForexInsight.exe, _internal/, unins000.exe
