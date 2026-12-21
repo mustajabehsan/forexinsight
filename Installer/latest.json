@@ -1,7 +1,7 @@
 {
-    "version":  "1.4.0",
-    "url":  "https://www.mustajabsolutions.com/download/ForexInsight-Setup-1.4.0.exe",
-    "sha256":  "ec855e28e198b1edbf83f1bd3d7fb5ad295d4b144d2e881faf88edb125822ee9",
-    "notes":  "Updates now ask first: Update now, in 1 hour, or tomorrow",
-    "published":  "2026-12-19T14:06:03Z"
+    "version":  "1.4.1",
+    "url":  "https://www.mustajabsolutions.com/download/ForexInsight-Setup-1.4.1.exe",
+    "sha256":  "a1ecfc7f3b6c028d3e0ab895c56555add03ec1f34cdf20239d5f97e9c93cb1f6",
+    "notes":  "New Mustajab Solutions logo. Updates ask first: Update now, in 1 hour, or tomorrow.",
+    "published":  "2026-12-21T06:08:27Z"
 }
