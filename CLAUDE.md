@@ -116,7 +116,7 @@ forex-insight/
   1. Stop `ForexInsight.exe`.
   2. Run the setup with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="C:\Github Projects\forexinsight\Installed Software"` and wait only for the installer process (`$p.WaitForExit()`), not `Start-Process -Wait`. That also waits for the app the installer launches, and hangs.
 - **Release to users:** bump `APP_VERSION` in `common.py`, then run `build\publish.ps1 -Notes "..." -Server ubuntu@<ip> -Key <pem>`. It uploads the installer first and `latest.json` last. Installed apps notice it within 6 hours; 1.4.0 and later ask the user first (1.1.0 to 1.3.x install silently). Never overwrite an installer version that `latest.json` already references; bump the version instead.
-- **Status (2026-12-19):** 1.4.0 is **published**. The server (AWS, ubuntu@54.84.118.251) serves `/var/www/downloads` at `https://(www.)mustajabsolutions.com/download/` through `/etc/nginx/snippets/forexinsight-downloads.conf`, included in the mustajabsolutions.com site config (set up by `build/server-setup.sh`). The website runs from `/var/www/Mustajab-Solutions` with pm2 (`mustajabsolutions`); its Forex Insight product page is on branch `forex-insight-download`, checked out there. The server's GitHub token is dead, so push branches to the server repo over SSH. Each further upload still needs the owner's go-ahead.
+- **Status (2026-12-21):** 1.4.1 is **published** (1.4.0 before it). The server (AWS, ubuntu@54.84.118.251) serves `/var/www/downloads` at `https://(www.)mustajabsolutions.com/download/` through `/etc/nginx/snippets/forexinsight-downloads.conf`, included in the mustajabsolutions.com site config (set up by `build/server-setup.sh`). The website runs from `/var/www/Mustajab-Solutions` with pm2 (`mustajabsolutions`); it runs branch `main`, which includes the Forex Insight product page and /downloads. The server's GitHub token is dead, so push branches to the server repo over SSH. Each further upload still needs the owner's go-ahead.
 
 ## Feature history (in order)
 
@@ -128,3 +128,4 @@ forex-insight/
 6. **Day-open fix** (the chip's daily change is keyed on the broker's day), the build set up on this ARM PC, and the **Day / Night theme** (1.3.0).
 7. **Weekend-aware** (1.3.1): the broker offset is no longer learned from frozen weekend ticks; spikes, the chip, the chart header, the Sessions axis and the News status know when the market is closed.
 8. **Update prompt** (1.4.0): updates are offered with Update now / In 1 hour / Tomorrow instead of installing silently; the menu shows "Install update x.y.z" while one waits.
+9. **New logo** (1.4.1): the Mustajab Solutions "m" with candles in its legs, released together with the update prompt.
