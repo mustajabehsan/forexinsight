@@ -7,21 +7,24 @@ import subprocess
 import time
 import tkinter as tk
 import winreg
+import winsound
 
 import MetaTrader5 as mt5
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
 import symbols
 import theme as T
-from chart_popup import ChartPopup, server_offset
+from chart_popup import DARK, LIGHT, ChartPopup, server_offset
 from news import WARN_S as NEWS_WARN_S, NewsFeed, install_service, relevant_currencies
+from notify import Toasts, show_card
 from sessions import feed_closed
+from setups import BY_KEY, SELL, SetupWatcher
 from spikes import LIVE_S, WARN_S, SpikeClock, countdown
 from context_menu import SEPARATOR, ContextMenu, Item
 from symbol_picker import SymbolPicker, badge_image
 from updater import Updater
-from common import (APP_VERSION, load_config, release_instance, save_config, self_command,
-                    set_startup, startup_enabled)
+from common import (APP_ID, APP_VERSION, load_config, release_instance, save_config,
+                    self_command, set_startup, startup_enabled)
 
 # Win32 ---------------------------------------------------------------------
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -135,11 +138,15 @@ def light_taskbar():
         return False
 
 
+SETUP_SHOW_S = 180              # how long the chip announces a new trade setup
+
+
 # MT5 feed ------------------------------------------------------------------
 class Mt5Feed:
     def __init__(self, cfg):
         self.cfg = cfg
         self.connected = False
+        self.session = 0          # counts connections: candles may be missing after a gap
         self.symbol = None
         self.info = None
         self.digits = 2
@@ -164,6 +171,7 @@ class Mt5Feed:
             self.connected = False
             return False
         self.connected = True
+        self.session += 1
         return self.set_symbol(name)
 
     def set_symbol(self, name):
@@ -274,6 +282,7 @@ class Theme:
             self.flat = (150, 150, 150)
         self.spike = (176, 112, 0) if light else (255, 183, 3)
         self.news = (200, 40, 40) if light else (255, 92, 92)
+        self.on_fill = (255, 255, 255) if light else (24, 24, 24)   # text on up / down
         self.gold_hi = (255, 222, 128)
         self.gold_lo = (196, 146, 32)
 
@@ -366,7 +375,10 @@ class ChipRenderer:
         # right column, right-aligned: percent over absolute change
         xr = self.w - self.pad
         pct_color = lines.get("pct_color") or lines["chg_color"]
-        d.text((xr, mid - line_gap), lines["pct"], font=self.f_chg, fill=pct_color, anchor="rs")
+        if lines.get("alert") == "setup":
+            self._setup_pill(img, lines["pct"], pct_color, theme.on_fill, xr, mid - line_gap)
+        else:
+            d.text((xr, mid - line_gap), lines["pct"], font=self.f_chg, fill=pct_color, anchor="rs")
         if lines.get("alert") == "news":
             # pulsing-red dot left of the news countdown
             l, t, r, b = d.textbbox((xr, mid - line_gap), lines["pct"], font=self.f_chg,
@@ -374,7 +386,7 @@ class ChipRenderer:
             rr = (b - t) * 0.32
             cx, cy = l - round(4 * self.s) - rr, (t + b) / 2
             d.ellipse((cx - rr, cy - rr, cx + rr, cy + rr), fill=pct_color)
-        elif lines.get("alert"):
+        elif lines.get("alert") == "spike":
             # lightning bolt left of the spike countdown
             l, t, r, b = d.textbbox((xr, mid - line_gap), lines["pct"], font=self.f_chg,
                                     anchor="rs")
@@ -387,6 +399,16 @@ class ChipRenderer:
         d.text((xr, mid + line_gap + round(2 * self.s)), lines["chg"], font=self.f_chg2,
                fill=lines["chg_color"], anchor="rt")
         return img
+
+    def _setup_pill(self, img, text, fill, fg, xr, base):
+        """A trade setup's "SELL" / "BUY" on a filled pill above the change."""
+        s, S = self.s, self.SS
+        w, h = round(self._tw(self.f_chg, text) + 12 * s), round(14 * s)
+        mask = Image.new("L", (w * S, h * S), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, w * S - 1, h * S - 1), 4 * s * S, fill=255)
+        x, y = xr - w, round(base + 1 * s) - h
+        img.paste(fill, (x, y), mask.resize((w, h), Image.LANCZOS))
+        ImageDraw.Draw(img).text((x + w / 2, y + h / 2), text, font=self.f_chg, fill=fg, anchor="mm")
 
 
 # Widget --------------------------------------------------------------------
@@ -432,11 +454,14 @@ class TaskbarWidget:
         self.picker = None
         self.spikes = SpikeClock(self.feed, server_offset)
         self.news = NewsFeed()
+        self.setups = SetupWatcher(self.feed, self.cfg, self.on_setup)
+        self.toasts = Toasts(APP_ID)
+        self.announced = None             # (setup, until): the chip shows it for a while
         self._service_checked = False
         self.chart = ChartPopup(self.root, self.feed, self.cfg, self.scale,
                                 self.light, self.fmt, lambda: self.last_data,
                                 self.save_chart_tf, self.open_picker, self.spikes, self.news,
-                                on_theme=self.set_theme)
+                                on_theme=self.set_theme, setups=self.setups)
         self.updater = Updater(self.root, self.cfg, self.scale, self.light,
                                self.chip_rect, self.is_busy, self.quit_for_update)
 
@@ -615,6 +640,8 @@ class TaskbarWidget:
                  toggle=lambda: self.cfg.get("spike_alerts", True)),
             Item("High-impact news alerts", self.toggle_news_alerts, "",
                  toggle=lambda: self.cfg.get("news_alerts", True)),
+            *([Item("Trade setup alerts", self.toggle_setup_alerts, "\ue7c1",
+                    toggle=lambda: self.cfg.get("setup_notify", True))] if self.setups.any_on else []),
             Item("Theme", self.set_theme, "\ue706", choices=T.MODES,
                  choice=lambda: T.mode(self.cfg)),
             (Item(f"Install update {self.updater.pending_version()}",
@@ -659,6 +686,52 @@ class TaskbarWidget:
         save_config(self.cfg)
         self.redraw(force=True)
 
+    def toggle_setup_alerts(self):
+        self.cfg["setup_notify"] = not self.cfg.get("setup_notify", True)
+        save_config(self.cfg)
+        self.redraw(force=True)
+
+    # trade setups -----------------------------------------------------------
+    def setup_text(self, su):
+        """A setup in words: (title, lines), for its notification."""
+        about = [BY_KEY[su.strategy].name, *su.why]
+        if su.fast:
+            about.append(f"Fast market, {su.candle5:.0f}-pip 5m candles")
+        return (f"{su.word} {self.cfg['label']} at {self.fmt(su.entry)}",
+                (f"Stop {self.fmt(su.stop)} ({su.risk:.0f} pips)  \u00b7  Target {self.fmt(su.target)}",
+                 "  \u00b7  ".join(about)))
+
+    def on_setup(self, su):
+        """A strategy's setup has just completed (called once per setup)."""
+        if self.cfg.get("setup_notify", True):
+            self.announced = (su, time.time() + SETUP_SHOW_S)
+            self.toasts.show(*self.setup_text(su), tag=su, sound=self.cfg.get("setup_sound", True))
+
+    def toast_events(self):
+        """React to what happened to our notifications since the last tick."""
+        event = self.toasts.poll()
+        if event is None:
+            return
+        what, su = event
+        if what == "clicked":
+            self.show_setup(su)
+        elif what == "failed":                    # Windows won't show it: use our own card
+            c = LIGHT if self.light else DARK
+            if self.cfg.get("setup_sound", True):
+                winsound.PlaySound("SystemExclamation", winsound.SND_ALIAS | winsound.SND_ASYNC)
+            show_card(self.root, self.chip_rect, self.scale, c, *self.setup_text(su),
+                      accent=c["down" if su.side == SELL else "up"],
+                      on_click=lambda: self.show_setup(su))
+
+    def show_setup(self, su):
+        """Open the chart window at a setup."""
+        self.announced = None                     # seen
+        if su.symbol != self.feed.symbol:
+            self.change_symbol(su.symbol)
+        self.chart.open_window(self.chip_rect())
+        if su.symbol == self.feed.symbol:         # else that pair can't be opened right now
+            self.chart.show_setup(su)
+
     def save_chart_tf(self, tf):
         self.cfg["chart_tf"] = tf
         save_config(self.cfg)
@@ -696,6 +769,7 @@ class TaskbarWidget:
                         install_service(ti.data_path)
             except Exception:
                 pass
+            self.setups.step(mt5, data)       # the trade-setup strategies, a small step too
             bid = data["bid"]
             if self.last_bid is not None and bid != self.last_bid:
                 self.flash_color = self.theme.up if bid > self.last_bid else self.theme.down
@@ -703,6 +777,7 @@ class TaskbarWidget:
             self.last_bid = bid
         else:
             self.last_bid = None
+        self.toast_events()
         if self._build_renderer():          # price got wider/narrower, or symbol changed
             self.place()
             self.redraw(force=True)
@@ -732,6 +807,15 @@ class TaskbarWidget:
             lines.update(chg="Closed", chg_color=t.dim)   # no countdowns while shut
         if stale:
             return lines
+        # a trade setup has just completed: what to do, over the entry price
+        if self.announced:
+            su, until = self.announced
+            if time.time() < until and su.status == "active":
+                sell = su.side == SELL
+                lines.update(pct="▼ SELL" if sell else "▲ BUY", pct_color=t.down if sell else t.up,
+                             chg=self.fmt(su.entry), chg_color=t.fg, alert="setup")
+                return lines
+            self.announced = None
         # high-impact news for this symbol close: the percent line becomes a red countdown
         if self.cfg.get("news_alerts", True):
             nxt = self.news.next_high(relevant_currencies(self.feed.info))
@@ -788,6 +872,8 @@ class TaskbarWidget:
         self.last_bid = self.last_data = None
         self.flash_until = 0.0
         self.spikes.reset()
+        self.setups.reset()
+        self.announced = None
         self.chart.reset_symbol()
         self.tick_now()
 

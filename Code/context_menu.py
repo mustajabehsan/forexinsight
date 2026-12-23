@@ -31,6 +31,25 @@ def _hex(c):
     return "#%02x%02x%02x" % c[:3]
 
 
+def switch_sprite(s, on, on_col, knob_col, off_col):
+    """Fluent toggle switch (RGBA)."""
+    w, h = round(34 * s), round(18 * s)
+    SS = 4
+    big = Image.new("RGBA", (w * SS, h * SS), (0, 0, 0, 0))
+    d = ImageDraw.Draw(big)
+    r = h * SS / 2
+    box = (0, 0, w * SS - 1, h * SS - 1)
+    if on:
+        d.rounded_rectangle(box, r, fill=on_col)
+        x, kc = w * SS - r, knob_col
+    else:
+        d.rounded_rectangle(box, r, outline=off_col, width=round(1.2 * s * SS))
+        x, kc = r, off_col
+    kr = r * 0.5
+    d.ellipse((x - kr, r - kr, x + kr, r + kr), fill=kc)
+    return big.resize((w, h), Image.LANCZOS)
+
+
 class Item:
     def __init__(self, label, action, icon="", toggle=None, danger=False,
                  choices=None, choice=None):
@@ -305,26 +324,10 @@ class ContextMenu:
         return big.resize((w, h), Image.LANCZOS)
 
     def _switch(self, img, x, y, on):
-        """Fluent toggle switch with its right edge at x, centred on y."""
-        s, c = self.s, self.c
-        w, h = round(34 * s), round(18 * s)
-        SS = 4
-        big = Image.new("RGBA", (w * SS, h * SS), (0, 0, 0, 0))
-        d = ImageDraw.Draw(big)
-        r = h * SS / 2
-        if on:
-            d.rounded_rectangle((0, 0, w * SS - 1, h * SS - 1), r, fill=c["tab_on"])
-            knob = (w * SS - r, r)
-            kc = c["tab_on_fg"]
-        else:
-            d.rounded_rectangle((0, 0, w * SS - 1, h * SS - 1), r,
-                                outline=c["switch_off"], width=round(1.2 * s * SS))
-            knob = (r, r)
-            kc = c["switch_off"]
-        kr = r * 0.5
-        d.ellipse((knob[0] - kr, knob[1] - kr, knob[0] + kr, knob[1] + kr), fill=kc)
-        sprite = big.resize((w, h), Image.LANCZOS)
-        img.paste(sprite, (round(x - w), round(y - h / 2)), sprite)
+        """Toggle switch with its right edge at x, centred on y."""
+        c = self.c
+        sprite = switch_sprite(self.s, on, c["tab_on"], c["tab_on_fg"], c["switch_off"])
+        img.paste(sprite, (round(x - sprite.width), round(y - sprite.height / 2)), sprite)
 
     def _segmented(self, img, right, cy, it, row_bg):
         """Compact segmented control, right edge at `right`; returns the

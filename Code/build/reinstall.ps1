@@ -1,15 +1,20 @@
 # Updates this PC's own installed copy from the newest built installer,
 # the same way an automatic update does: stop the app, install silently
 # over it (settings kept), and the installer starts the new version.
+# It goes where the app is installed now; -Dir puts it somewhere else.
 #
 #   powershell -ExecutionPolicy Bypass -File Code\build\reinstall.ps1
 #
 # Run build.ps1 first. Run this outside sandboxed shells: the installer writes
 # to the user's registry and Start menu.
-param(
-    [string]$Dir = (Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) "Installed Software")
-)
+param([string]$Dir)
 $ErrorActionPreference = "Stop"
+if (-not $Dir) {                               # the folder the last setup registered (AppId in setup.iss)
+    $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{23DBC026-4D4C-46E9-93C1-268A5E412AD0}_is1"
+    $Dir = (Get-ItemProperty $key -ErrorAction SilentlyContinue).InstallLocation
+}
+if (-not $Dir) { $Dir = Join-Path $env:LOCALAPPDATA "Programs\Forex Insight" }
+$Dir = $Dir.TrimEnd("\")                       # a \ before the closing quote of /DIR would escape it
 $build = $PSScriptRoot
 $code = Split-Path $build -Parent
 . "$build\python.ps1"                          # sets $python (x64 Python 3.11)
