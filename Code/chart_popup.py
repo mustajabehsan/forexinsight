@@ -31,8 +31,8 @@ import session_liquidity as SL
 import sessions as S
 from spikes import WARN_S, countdown
 
-MODES = (("chart", "Chart"), ("sessions", "Sessions"), ("news", "News"))
-SESS_LABEL = "Session H/L"
+MODES = (("chart", "Chart"), ("sessions", "Sessions"), ("news", "News"), ("setups", "Setups"))
+SESS_LABEL, SETUP_LABEL = "Session H/L", "Setups"
 
 TIMEFRAMES = [("1m", mt5.TIMEFRAME_M1, 60), ("5m", mt5.TIMEFRAME_M5, 300),
               ("15m", mt5.TIMEFRAME_M15, 900), ("30m", mt5.TIMEFRAME_M30, 1800),
@@ -449,6 +449,12 @@ def inside(rect, x, y):
     return rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3]
 
 
+def _overlaps(rect, taken):
+    """Whether a tag's rectangle touches one that is already placed."""
+    return any(rect[0] < r[2] + 2 and r[0] < rect[2] + 2 and rect[1] < r[3] + 1
+               and r[1] < rect[3] + 1 for r in taken)
+
+
 class View:
     """What part of the history is on screen, for one timeframe."""
 
@@ -468,8 +474,11 @@ class View:
 
 class ChartPopup:
     def __init__(self, root, feed, cfg, scale, light, fmt, get_tick, on_tf_change,
-                 on_change_pair, spikes=None, news=None, on_theme=None):
+                 on_change_pair, spikes=None, news=None, on_theme=None, setups=None):
         self.root = root
+        self.setups = setups              # SetupWatcher: the trade-setup strategies
+        self.setup_on = bool(cfg.get("chart_setups", True))
+        self.hover_setup = False
         self.on_theme = on_theme          # header sun/moon button: on_theme("day" / "night")
         self._icons = {}
         self.news = news                  # NewsFeed: the week's economic calendar
@@ -550,8 +559,9 @@ class ChartPopup:
         self.f_cd = _font("segoeui.ttf", round(8.5 * s))
         self.f_ohlc_k = _font("segoeui.ttf", round(9.5 * s))
         self.f_ohlc_v = _font("seguisb.ttf", round(9.5 * s))
-        from popup_views import NewsView, SessionsView
-        self.panes = {"sessions": SessionsView(self), "news": NewsView(self)}
+        from popup_views import NewsView, SessionsView, SetupsView
+        self.panes = {"sessions": SessionsView(self), "news": NewsView(self),
+                      "setups": SetupsView(self)}
         self._layout(*self.compact_size)
 
     @property
@@ -589,7 +599,7 @@ class ChartPopup:
         s = self.s
         self.W, self.H = W, H
         p = self.pad = round(16 * s)
-        self.mode_y = round(64 * s)               # Chart / Sessions / News switcher
+        self.mode_y = round(64 * s)               # Chart / Sessions / News / Setups switcher
         self.tabs_y, self.tab_h = round(98 * s), round(26 * s)
         self.axis_w = round(68 * s)
         self.chart = (p, round(136 * s), W - p - self.axis_w, H - round(72 * s))
@@ -634,11 +644,15 @@ class ChartPopup:
         # session highs/lows toggle: right end of the view-switcher row
         w = round(32 * s + self.f_tab.getlength(SESS_LABEL))
         self.sess_rect = (W - p - w, self.mode_y, W - p, self.mode_y + self.tab_h)
+        # trade setups toggle, left of it (shown while a strategy is on)
+        x1 = self.sess_rect[0] - round(6 * s)
+        w = round(32 * s + self.f_tab.getlength(SETUP_LABEL))
+        self.setup_rect = (x1 - w, self.mode_y, x1, self.mode_y + self.tab_h)
         # view switcher, sized to its labels
         gap, x = round(2 * s), p + round(2 * s)
         self.mode_rects = []
         for key, label in MODES:
-            w = round(self.f_tab.getlength(label) + 30 * s)
+            w = round(self.f_tab.getlength(label) + 24 * s)
             self.mode_rects.append((key, (x, self.mode_y + gap, x + w,
                                           self.mode_y + self.tab_h - gap)))
             x += w
@@ -707,7 +721,7 @@ class ChartPopup:
         self._dib = None
         self.pointer = self.drag = self.hover_tab = self.hover_mode = self.hover_win = None
         self.hover_axis = self.hover_symbol = self.hover_liq = self.hover_sr = False
-        self.hover_sess = False
+        self.hover_sess = self.hover_setup = False
         self.hover_smc = self.hover_spike = False
         if self.expanded:                 # next hover opens the normal flyout again
             self._resize_views(self.compact_size[0])
@@ -881,6 +895,23 @@ class ChartPopup:
         win.lift()
         win.focus_force()
         self._redraw()
+
+    def open_window(self, anchor):
+        """Open the chart as a window, or bring the open one to the front."""
+        self.anchor = anchor
+        if self.win is None:
+            if self.show_job:
+                self.root.after_cancel(self.show_job)
+                self.show_job = None
+            self._open_window()
+            self._refresh()
+        elif self.state == "compact":
+            self.set_state("window")
+        else:
+            if self.win.state() == "iconic":
+                self.win.deiconify()
+            self.win.lift()
+            self.win.focus_force()
 
     def _set_fullscreen(self, on):
         """Full screen on the monitor the window is on (Tk's own -fullscreen
@@ -1192,6 +1223,9 @@ class ChartPopup:
         tick = self.get_tick()
         if tick and i1 == n:
             lo, hi = min(lo, tick["bid"]), max(hi, tick["bid"])
+            if self._setups_shown():         # keep an open trade's stop and target in view
+                for su in self.setups.active():
+                    lo, hi = min(lo, su.stop, su.target), max(hi, su.stop, su.target)
         span = hi - lo or max(abs(hi) * 0.0005, 0.01)
         mid, half = (hi + lo) / 2, span / 2 * 1.12
         return mid - half, mid + half
@@ -1293,6 +1327,46 @@ class ChartPopup:
         save_config(self.cfg)
         self._redraw()
 
+    def toggle_setups(self):
+        self.setup_on = not self.setup_on
+        self.cfg["chart_setups"] = self.setup_on
+        save_config(self.cfg)
+        self._redraw()
+
+    def _setups_shown(self):
+        """Whether this timeframe's chart draws trade setups."""
+        return bool(self.setup_on and self.setups and TF_SECONDS[self.tf] <= 3600)
+
+    def show_setup(self, su):
+        """Jump to a setup: the Chart tab, on the finest timeframe whose
+        history reaches back to it, with the whole trade in view."""
+        if not self.setup_on:
+            self.toggle_setups()
+        tfs = ("1m", "5m", "15m", "30m", "1H")
+        fine = min(su.tf, su.bos_tf, key=tfs.index)
+        age = time.time() + _server_offset - su.bos_from
+        tf = next((tf for tf in tfs[tfs.index(fine):]
+                   if age < 0.9 * HISTORY * TF_SECONDS[tf]), "1H")
+        self.set_mode("chart")
+        if tf != self.tf:
+            self.tf, self.rates = tf, None
+            self.on_tf_change(tf)
+        self._load()
+        if self.rates is None:
+            return
+        t = self.rates["time"].astype(np.int64)
+        n = len(t)
+        a = int(np.searchsorted(t, su.bos_from))
+        b = n if su.closed_t is None else int(np.searchsorted(t, su.closed_t))
+        v = self.view
+        v.auto = True
+        v.count = min(max((b - a) * 1.6, self.default_bars()), MAX_BARS)
+        start = a - max((v.count - (b - a)) / 2, 0.1 * v.count)
+        v.end_off = min(start + v.count - n, RIGHT_MARGIN)
+        self._clamp(v)
+        v.target_count, v.target_end_off = v.count, v.end_off
+        self._redraw()
+
     def toggle_smc(self):
         self.smc_on = not self.smc_on
         self.cfg["chart_smc"] = self.smc_on
@@ -1339,7 +1413,7 @@ class ChartPopup:
             return                      # still dragging; Tk keeps sending us motion
         self.pointer, self.hover_tab, self.hover_mode, self.hover_win = None, None, None, None
         self.hover_axis = self.hover_symbol = self.hover_liq = self.hover_sr = False
-        self.hover_sess = False
+        self.hover_sess = self.hover_setup = False
         self.hover_smc = self.hover_spike = False
         if not self.expanded and self._pointer_outside():
             self.hide()                 # left the flyout itself: close at once
@@ -1377,11 +1451,13 @@ class ChartPopup:
         self.hover_symbol = inside(self.symbol_rect, e.x, e.y)
         self.hover_liq = inside(self.liq_rect, e.x, e.y)
         self.hover_sess = inside(self.sess_rect, e.x, e.y)
+        self.hover_setup = self._setup_toggle and inside(self.setup_rect, e.x, e.y)
         self.hover_sr = inside(self.sr_rect, e.x, e.y)
         self.hover_smc = inside(self.smc_rect, e.x, e.y)
         self.hover_spike = inside(self.spike_rect, e.x, e.y)
         if (self.hover_tab or self.hover_symbol or self.hover_liq or self.hover_sr or self.hover_sess
                 or self.hover_smc or self.hover_spike or self.hover_mode or self.hover_win
+                or self.hover_setup
                 or inside(self.auto_rect, e.x, e.y)):
             cursor = "hand2"
         elif self.hover_axis:
@@ -1434,6 +1510,9 @@ class ChartPopup:
             return
         if inside(self.sess_rect, e.x, e.y):
             self.toggle_session_liq()
+            return
+        if self._setup_toggle and inside(self.setup_rect, e.x, e.y):
+            self.toggle_setups()
             return
         if inside(self.liq_rect, e.x, e.y):
             self.toggle_liquidity()
@@ -1551,11 +1630,16 @@ class ChartPopup:
         sprite = self._pill(max(1, x1 - x0), max(1, y1 - y0), color, radius)
         img.paste(sprite, (x0, y0), sprite)
 
+    @property
+    def _setup_toggle(self):
+        """The chart's Setups toggle is there while a strategy is on."""
+        return bool(self.setups and self.setups.any_on)
+
     def _base(self):
         """Background + timeframe control; only rebuilt when they change."""
         key = (self.tf, self.hover_tab, self.liq_on, self.hover_liq, self.sr_on, self.hover_sr,
                self.smc_on, self.hover_smc, self.mode, self.hover_mode, self.W, self.H,
-               self.sess_on, self.hover_sess)
+               self.sess_on, self.hover_sess, self._setup_toggle, self.setup_on, self.hover_setup)
         if key != self._base_key:
             img = Image.new("RGB", (self.W, self.H), self.c["bg"])
             self._draw_modes(img)
@@ -1583,12 +1667,17 @@ class ChartPopup:
                          ("bsl", "ssl"), "dots")
             self._toggle(img, self.sess_rect, SESS_LABEL, self.sess_on, self.hover_sess,
                          ("s_london", "s_tokyo"), "bars")
-            # usage hint between the view switcher and the session toggle, when it fits
+            left = self.sess_rect[0]
+            if self._setup_toggle:
+                self._toggle(img, self.setup_rect, SETUP_LABEL, self.setup_on, self.hover_setup,
+                             ("down", "up"), "boxes")
+                left = self.setup_rect[0]
+            # usage hint between the view switcher and the toggles, when it fits
             d = FastDraw(img)
             hint = "Scroll to zoom · drag to pan · drag the price axis to stretch"
-            room = self.sess_rect[0] - self.mode_track[2] - round(24 * s)
+            room = left - self.mode_track[2] - round(24 * s)
             if self.f_axis.getlength(hint) <= room:
-                d.text((self.sess_rect[0] - round(12 * s),
+                d.text((left - round(12 * s),
                         (self.mode_track[1] + self.mode_track[3]) / 2),
                        hint, font=self.f_axis, fill=c["faint"], anchor="rm")
             self._base_img, self._base_key = img, key
@@ -1661,7 +1750,7 @@ class ChartPopup:
         return m
 
     def _draw_modes(self, img):
-        """The Chart / Sessions / News switcher."""
+        """The Chart / Sessions / News / Setups switcher."""
         c = self.c
         self._paste_pill(img, self.mode_track, c["track"], 7)
         d = FastDraw(img)
@@ -1832,8 +1921,9 @@ class ChartPopup:
                        fill=col or c["dim"], anchor="rm")
             pane.render(img, d, (p, self.tabs_y, W - p, self.sep_y - round(8 * s)))
             d.line((p, self.sep_y, W - p, self.sep_y), fill=c["grid"])
-            note = ("All times in Pakistan time" if self.mode == "sessions" else
-                    "Calendar: Forex Factory · today, Pakistan time")
+            note = {"sessions": "All times in Pakistan time",
+                    "news": "Calendar: Forex Factory · today, Pakistan time",
+                    "setups": "Watches the chip's pair · alerts when the entry candle closes"}[self.mode]
             d.text((p, self.footer_y), note, font=self.f_ohlc_k, fill=c["dim"], anchor="lm")
             up = self.spikes.upcoming() if self.spikes and self.spikes.spikes else None
             if up:
@@ -2015,6 +2105,19 @@ class ChartPopup:
                     ld.ellipse((round(x1) - rr, y - rr, round(x1) + rr, y + rr),
                                outline=_mix(c["bg"], col, 0.8), width=lw_)
 
+        t_arr = times.astype("int64")
+
+        def x_at(ts):                        # x (chart-local) of a server time
+            k = int(np.searchsorted(t_arr, ts, side="right")) - 1
+            if k < 0:
+                return -1e9
+            return (k + min((ts - int(t_arr[k])) / tf_sec, 1.0) - start) * slot
+
+        # trade setups: the main level, the broken one, the sweep, the entry boxes
+        setup_tags, setup_prices = [], []
+        if self._setups_shown():
+            setup_tags, setup_prices = self._draw_setups(ld, x_at, yp, cw, ch, slot)
+
         # session liquidity: last Asian / London / NY session and previous-day
         # highs and lows. A thick segment spans the session itself; from its
         # close the level runs on solid while untaken, dotted up to the
@@ -2022,15 +2125,9 @@ class ChartPopup:
         sess_tags = []
         if self.sess_on:
             off = _server_offset
-            tf_sec_ = TF_SECONDS[self.tf]
-            t_arr = times.astype("int64")
 
             def xt(utc):                     # x (chart-local) of a UTC moment
-                ts = utc + off
-                k = int(np.searchsorted(t_arr, ts, side="right")) - 1
-                if k < 0:
-                    return -1e9
-                return (k + min((ts - int(t_arr[k])) / tf_sec_, 1.0) - start) * slot
+                return x_at(utc + off)
 
             lw_ = max(1, round(s))
             # previous day first, so session segments draw on top of it
@@ -2080,6 +2177,9 @@ class ChartPopup:
                 ld.rectangle((x - bw // 2, top, x - bw // 2 + bw - 1, max(bot, top + 1)),
                              fill=col)
 
+        taken = []                           # tag rectangles placed so far
+        self._place_setup_tags(layer, ld, setup_tags, taken, cw, ch)
+
         # S/R: a mark on every test candle, and a tag with the test count
         used_sr = []
         for kind, y0, y1, tests, col in sr_draw:
@@ -2097,16 +2197,15 @@ class ChartPopup:
             tw_ = self.f_small.getlength(text) + round(10 * s)
             th_ = round(13 * s)
             cy_ = min(max((max(0, y0) + min(ch, y1)) / 2, th_ / 2), ch - th_ / 2)
-            if any(abs(cy_ - u) < th_ + 2 for u in used_sr):
+            rect = (round(4 * s), round(cy_ - th_ / 2), round(4 * s + tw_), round(cy_ + th_ / 2))
+            if any(abs(cy_ - u) < th_ + 2 for u in used_sr) or _overlaps(rect, taken):
                 continue
             used_sr.append(cy_)
-            rect = (round(4 * s), round(cy_ - th_ / 2), round(4 * s + tw_), round(cy_ + th_ / 2))
             self._paste_pill(layer, rect, _mix(c["bg"], col, 0.85), 4)
             ld.text(((rect[0] + rect[2]) / 2, cy_), text, font=self.f_small,
                     fill=(255, 255, 255), anchor="mm")
 
         # OB / FVG tags at the start of each box: what it is and its liquidity
-        taken = []
         th_ = round(13 * s)
         for z, xl, yt, yb, col in sorted(smc_draw, key=lambda t: t[0]["kind"] != "ob"):
             how = "swept" if z["conf"] == "sweep" else "near"
@@ -2122,8 +2221,7 @@ class ChartPopup:
                 cy_ = yt - th_ / 2 - 1               # over a thin bearish box
             cy_ = min(max(cy_, th_ / 2), ch - th_ / 2)
             rect = (round(x0_), round(cy_ - th_ / 2), round(x0_ + tw_), round(cy_ + th_ / 2))
-            if any(rect[0] < r[2] + 2 and r[0] < rect[2] + 2 and rect[1] < r[3] + 1
-                   and r[1] < rect[3] + 1 for r in taken):
+            if _overlaps(rect, taken):
                 continue
             taken.append(rect)
             self._paste_pill(layer, rect, _mix(c["bg"], col, 0.9 if not z["touched"] else 0.65), 4)
@@ -2164,8 +2262,7 @@ class ChartPopup:
                 x0_ = min(max(xs + round(6 * s), 2), cw - tw_ - round(34 * s))
                 x1_ = x0_ + tw_
             rect = (round(x0_), round(cy_ - th_ / 2), round(x1_), round(cy_ + th_ / 2))
-            if rect[0] < 0 or any(rect[0] < r[2] + 2 and r[0] < rect[2] + 2
-                                  and rect[1] < r[3] + 1 and r[1] < rect[3] + 1 for r in taken):
+            if rect[0] < 0 or _overlaps(rect, taken):
                 continue
             taken.append(rect)
             swept = xs is not None
@@ -2224,9 +2321,18 @@ class ChartPopup:
         if cross:
             cy = ptr[1]
             cross_tag = (tag_x0, cy - tag_h / 2, tag_x1, cy + tag_h / 2)
+        # an open setup's entry, stop and target, where they don't cover the live price
+        marks = [live_tag, cross_tag]
+        for price, col in setup_prices:
+            yy, half = cy0 + yp(price), round(7.5 * s)
+            tag = (tag_x0, yy - half, tag_x1, yy + half)
+            if cy0 <= yy <= cy1 and not any(t and tag[1] < t[3] + 1 and t[1] < tag[3] + 1 for t in marks):
+                marks.append(tag)
+                self._paste_pill(img, tag, _mix(c["bg"], col, 0.22))
+                d.text(((tag_x0 + tag_x1) / 2, yy), self.fmt(price), font=self.f_axis, fill=col, anchor="mm")
         for price, y in grid_prices:
             yy = cy0 + y
-            if any(t and t[1] - 8 * s <= yy <= t[3] + 8 * s for t in (live_tag, cross_tag)):
+            if any(t and t[1] - 8 * s <= yy <= t[3] + 8 * s for t in marks):
                 continue
             d.text((cx1 + round(10 * s), yy), f"{price:,.{dec}f}", font=self.f_axis,
                    fill=c["faint"], anchor="lm")
@@ -2316,6 +2422,136 @@ class ChartPopup:
                      f"{dt:%d %b}  {clock(dt)}")
         d.text((W - p, fy), right, font=self.f_ohlc_k, fill=c["dim"], anchor="rm")
         return img
+
+    def _draw_setups(self, d, x_at, yp, cw, ch, slot):
+        """Trade setups, under the candles. x_at(server time) and yp(price) give
+        chart-local pixels. Returns the tags to put over the candles later,
+        [(texts, colour, x, y, side)] with the wording and shorter ones for when it
+        doesn't fit, and side "l"/"r" for the edge at x; and an open trade's
+        prices for the axis, [(price, colour)]."""
+        c, s, bg = self.c, self.s, self.c["bg"]
+        lw = max(1, round(s))
+        th = round(13 * s)
+        tags, prices = [], []
+
+        def box(lo, hi, x0, x1, col, fill, edge=0.0):
+            y0, y1 = round(yp(hi)), round(yp(lo))
+            x0, x1 = max(0, round(x0)), min(cw, round(x1))
+            if x1 <= x0 or y1 < 0 or y0 > ch:
+                return
+            d.rectangle((x0, max(0, y0), x1, min(ch, y1)), fill=_mix(bg, col, fill))
+            for y in (y0, y1):
+                if edge and 0 <= y <= ch:
+                    d.line((x0, y, x1, y), fill=_mix(bg, col, edge))
+
+        def level(z, x0, x1, side, fill=0.12):
+            box(z[0], z[1], x0, x1, c["res" if side > 0 else "sup"], fill, 0.35)
+
+        def swing_line(price, t0, t1, col, dotted=False):
+            """A swing's level from its candle to another moment (None: the edge)."""
+            y = round(yp(price))
+            x0 = max(0, round(x_at(t0) + slot / 2))
+            x1 = cw if t1 is None else min(cw, round(x_at(t1)))
+            if 0 <= y <= ch and x1 > x0:
+                if dotted:
+                    self._dotted_h(d, y, x0, x1, col)
+                else:
+                    d.line((x0, y, x1, y), fill=col, width=lw)
+                return x0, x1, y
+            return None
+
+        def fits(text, seg):
+            """Only a line longer than its label carries one: on the higher
+            timeframes both shrink to a candle or two, under the tags."""
+            return seg and seg[1] - seg[0] >= self.f_small.getlength(text)
+
+        # a setup that is still forming: what the strategy is waiting for
+        for st in self.setups.strategies:
+            run = self.setups.runner(st.key) if self.setups.state == "live" else None
+            for kind, lo, hi, t0, text in (run.engine.marks() if run else ()):
+                side = run.engine.side
+                if kind == "level":
+                    level((lo, hi), 0 if t0 is None else x_at(t0) - 3 * slot, cw, side)
+                    tags.append(((text,), c["res" if side > 0 else "sup"], 4 * s, yp((lo + hi) / 2), "l"))
+                else:
+                    col = c["fg"] if kind == "bos" else c["bsl" if side > 0 else "ssl"]
+                    seg = swing_line(lo, t0, None, _mix(bg, col, 0.75), dotted=kind == "pool")
+                    if seg:
+                        up = (kind == "pool") == (side > 0)
+                        tags.append(((text,), col, cw - 34 * s,
+                                     seg[2] + (th / 2 + 2 * s) * (-1 if up else 1), "r"))
+
+        name = {st.key: st.name for st in self.setups.strategies}
+        open_now = self.setups.active()
+        for su in self.setups.recent():
+            live = any(su is o for o in open_now)
+            xe = x_at(su.time)
+            xz = cw if live else max(x_at(su.closed_t or su.time), xe + 10 * s)
+            if xz < 0 or x_at(su.level_t) > cw:
+                continue
+            sell = su.side > 0
+            level(su.level, x_at(su.level_t) - 3 * slot, xz, su.side, 0.12 if live else 0.08)
+            # the trade: risk and reward from the entry candle's close
+            box(*sorted((su.entry, su.stop)), xe, xz, c["down"], 0.3 if live else 0.2)
+            box(*sorted((su.entry, su.target)), xe, xz, c["up"], 0.26 if live else 0.16)
+            ye = round(yp(su.entry))
+            if 0 <= ye <= ch and xz > 0 and xe < cw:
+                d.line((max(0, round(xe)), ye, min(cw, round(xz)), ye), fill=_mix(bg, c["fg"], 0.7), width=lw)
+            # the broken level, solid up to the break and dotted to the entry
+            col = _mix(bg, c["fg"], 0.75)
+            seg = swing_line(su.bos, su.bos_from, su.bos_t, col)
+            swing_line(su.bos, su.bos_t, su.time, _mix(bg, c["fg"], 0.45), dotted=True)
+            if fits("BOS", seg):
+                d.text(((seg[0] + seg[1]) / 2, seg[2] + (2 if sell else -2) * s), "BOS", font=self.f_small,
+                       fill=col, anchor="mt" if sell else "mb")
+            # liquidity the retest took
+            if su.sweep is not None:
+                col = c["bsl" if sell else "ssl"]
+                seg = swing_line(su.sweep, su.sweep_from, su.sweep_t, _mix(bg, col, 0.8), dotted=True)
+                if seg:
+                    rr = round(2.5 * s)
+                    d.ellipse((seg[1] - rr, seg[2] - rr, seg[1] + rr, seg[2] + rr), outline=col, width=lw)
+                    # ends at the sweep, so it stays clear of the entry's tag
+                    text = f"{su.sweep_name} swept" if su.sweep_name else "swept"
+                    text = text if fits(text, seg) else "swept"
+                    if fits(text, seg):
+                        d.text((seg[1] + rr, seg[2] + (-3 if sell else 3) * s), text, font=self.f_small,
+                               fill=col, anchor="rb" if sell else "rt")
+            # what it was and how it went, outside the stop
+            texts = (f"{su.word} \u00b7 {name.get(su.strategy, 'Setup')}", su.word)
+            if su.status != "active":
+                v = self.panes["setups"].pips(su.pips())
+                texts = (f"{texts[0]} \u00b7 {v}", v)
+            y = yp(su.stop) + (-(th / 2 + 3 * s) if sell else th / 2 + 3 * s)
+            tags.append((texts, c["down" if sell else "up"], xe, y, "l"))
+            if live:
+                prices = [(su.entry, c["fg"]), (su.stop, c["down"]), (su.target, c["up"])]
+                tags.append(((f"Stop {su.risk:.0f} pips", "Stop"), c["down"], cw - 6 * s,
+                             yp(su.stop) + (th / 2 + 3 * s) * (1 if sell else -1), "r"))
+                tags.append(((f"Target {su.reward:.0f} pips", "Target"), c["up"], cw - 6 * s,
+                             yp(su.target) + (th / 2 + 3 * s) * (-1 if sell else 1), "r"))
+        return tags, prices
+
+    def _place_setup_tags(self, layer, d, tags, taken, cw, ch):
+        """Pills for _draw_setups' tags, in the longest wording that is free to stand."""
+        c, s = self.c, self.s
+        th = round(13 * s)
+        for texts, col, x, y, side in tags:
+            for text in texts:
+                tw = self.f_small.getlength(text) + round(10 * s)
+                x0 = x if side == "l" else x - tw
+                if not -tw < x0 < cw or not 0 <= y <= ch:
+                    continue
+                x0 = min(max(x0, 2), cw - tw - 2)
+                yc = min(max(y, th / 2 + 1), ch - th / 2 - 1)
+                rect = (round(x0), round(yc - th / 2), round(x0 + tw), round(yc + th / 2))
+                if _overlaps(rect, taken):
+                    continue
+                taken.append(rect)
+                self._paste_pill(layer, rect, _mix(c["bg"], col, 0.85), 4)
+                d.text(((rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2), text, font=self.f_small,
+                       fill=c["bg"] if col is c["fg"] else (255, 255, 255), anchor="mm")
+                break
 
     def _spike_pill(self, img, d, up, left_limit):
         """Footer countdown to the next spike time; it doubles as the marker toggle.

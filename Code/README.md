@@ -1,6 +1,6 @@
 # Forex Insight
 
-Live market prices from MetaTrader 5, shown as a small chip on the Windows taskbar. It covers gold, oil, forex, crypto, indices and stocks, with an interactive candle chart on hover.
+Live market prices from MetaTrader 5, shown as a small chip on the Windows taskbar. It covers gold, oil, forex, crypto, indices and stocks, with an interactive candle chart on hover and alerts when one of your trade setups forms.
 
 ```
 ( Au )  XAU/USD      ▼ 0.46%
@@ -14,17 +14,15 @@ forex-insight/
 ├── Installer/                 FOR USERS: only the setup file
 │   ├── ForexInsight-Setup-<ver>.exe, ForexInsight-Setup.exe (same file, fixed name)
 │   └── latest.json            update manifest, written by publish.ps1
-├── Code/                      FOR YOU: the source code
-│   ├── main.py … widget.py    Python modules (see table below)
-│   ├── run.bat                Run from source (add --setup for the wizard)
-│   ├── requirements.txt
-│   ├── assets/                icon.ico, logo.png, brand.png (bundled into the app); logo.svg, logo-1024.png (brand mark, from build/make_assets.py)
-│   └── build/                 build.ps1, publish.ps1, setup.iss, make_assets.py, artwork/
-└── Installed Software/        YOUR INSTALLED COPY, created by the setup
-    └── ForexInsight.exe, _internal/, unins000.exe
+└── Code/                      FOR YOU: the source code
+    ├── main.py … widget.py    Python modules (see table below)
+    ├── run.bat                Run from source (add --setup for the wizard)
+    ├── requirements.txt
+    ├── assets/                icon.ico, logo.png, brand.png (bundled into the app); logo.svg, logo-1024.png (brand mark, from build/make_assets.py)
+    └── build/                 build.ps1, reinstall.ps1, publish.ps1, setup.iss, make_assets.py, artwork/
 ```
 
-Users who run the setup get the app in `%LOCALAPPDATA%\Programs\Forex Insight\` by default. On this PC it was installed into `Installed Software\` instead. The setup remembers that folder for future updates. Settings are kept in `%APPDATA%\Forex Insight\config.json`. Temporary build files go to `%TEMP%\ForexInsightBuild`, not into the project.
+The setup installs the app into `%LOCALAPPDATA%\Programs\Forex Insight\` by default, on this PC too, and remembers the folder for future updates. Settings are kept in `%APPDATA%\Forex Insight\config.json`, the trade setups you were alerted to in `setups.json` next to it. Temporary build files go to `%TEMP%\ForexInsightBuild`, not into the project.
 
 ## What users get: `Installer\ForexInsight-Setup.exe`
 
@@ -39,12 +37,12 @@ Installing needs no admin prompt (only the MT5 installer asks for one). Uninstal
 ## Using the widget
 
 - The price flashes green or red on each tick. The change shown is since today's D1 open.
-- **Hover** to open the flyout. Its **Chart / Sessions / News** switcher (top left) remembers the last tab you used.
+- **Hover** to open the flyout. Its **Chart / Sessions / News / Setups** switcher (top left) remembers the last tab you used.
 - **Chart window:** the buttons at the top right of the flyout open the chart as a normal Windows window:
   - **Open as window** (square icon), or **double-click the flyout's header**: the chart opens maximized the first time. After that it opens where you left it: same monitor, size, and maximized or not.
   - It works like any app: a taskbar button, **minimize / maximize / close** in its title bar, resizing from the edges, Aero Snap, and **dragging by the title bar to another monitor**. Double-clicking the header inside also maximizes or restores it.
   - **Full screen** (corner icon, or **F11**) covers the monitor the window is on, taskbar included. **Esc**, F11 or the corner icon again goes back to the window; in full screen a **✕** closes it.
-  - The window stays open until you close it, and the chip's hover flyout works as usual meanwhile. Candles keep their width, so a wider chart shows more history. All three tabs work at any size, and the title bar follows the light or dark theme.
+  - The window stays open until you close it, and the chip's hover flyout works as usual meanwhile. Candles keep their width, so a wider chart shows more history. All tabs work at any size, and the title bar follows the light or dark theme.
 - The small flyout closes as soon as the pointer leaves it. Leaving the chip waits a quarter second, so you can move up into the flyout.
 - **Chart tab:** an interactive candle chart with timeframes 1m, 5m, 15m, 30m, 1H, 4H and 1D.
   - **Mouse wheel** zooms (8 to 400 candles). **Drag** to pan; **Shift + wheel** also pans. **Double-click** jumps back to the latest candles.
@@ -53,7 +51,8 @@ Installing needs no admin prompt (only the MT5 installer asks for one). Uninstal
   - The live price tag counts down to the candle's close, like TradingView.
   - **S/R** (top right, off by default) draws support and resistance zones from each timeframe's own swings. Every zone shows how often price was rejected there ("R · 4 tests"), with a mark on each test candle. A visit that closes through the zone counts as a break, not a test. Only zones tested at least twice are shown, the 3 nearest above and below the price.
   - **Liquidity** (top right, off by default) marks buy-side (BSL) liquidity at swing highs and sell-side (SSL) at swing lows, on every timeframe. Resting levels run to the right edge; once price trades through one it turns dotted and ends at the sweep candle.
-  - **Session H/L** (top right, next to the Chart / Sessions / News switcher, on by default) marks the high and low of the last completed **Asian**, **London** and **New York** sessions and of the **previous trading day** (the broker's daily candle), coloured like the Sessions tab, with the previous day in grey. A thick segment spans the session itself. The level then runs on as a solid line while it is untaken, tagged like "London High · BSL" (or "Asia Low · Fri" for an older day). Once price trades through it, it turns dotted up to the sweep candle, with a small circle and the tag "Asia High · swept". Levels at the same price share one tag ("Prev Day Low + NY Low · SSL"). Session times come from the sessions shown in the Sessions tab; highs and lows from 5-minute candles, refreshed every 20 seconds and checked against the live price in between.
+  - **Setups** (top right, there while a strategy is switched on in the Setups tab) draws the trade setups on 1m to 1H charts. While one forms, you see what the strategy is watching: the main level, the broken level, and liquidity that still has to be swept. A completed setup shows its main level, the break of structure ("BOS"), the sweep, and the trade as two boxes from the entry: stop in red, target in green. Its tag gives the result ("SELL · Trend Retest · +100 pips"). An open trade also has its prices on the axis.
+  - **Session H/L** (top right, in the row of the tab switcher, on by default) marks the high and low of the last completed **Asian**, **London** and **New York** sessions and of the **previous trading day** (the broker's daily candle), coloured like the Sessions tab, with the previous day in grey. A thick segment spans the session itself. The level then runs on as a solid line while it is untaken, tagged like "London High · BSL" (or "Asia Low · Fri" for an older day). Once price trades through it, it turns dotted up to the sweep candle, with a small circle and the tag "Asia High · swept". Levels at the same price share one tag ("Prev Day Low + NY Low · SSL"). Session times come from the sessions shown in the Sessions tab; highs and lows from 5-minute candles, refreshed every 20 seconds and checked against the live price in between.
   - **OB · FVG** (top right, off by default) draws order blocks and fair value gaps that sit at liquidity, on every timeframe. A fair value gap is a three-candle imbalance left by a strong displacement candle (at least a quarter of the average candle range tall). An order block is the last opposite candle before that displacement, kept only if the move closed beyond the previous swing (a break of structure). A zone is shown only with liquidity confluence: **swept** when the opposite pool (SSL under a bullish zone, BSL over a bearish one) was taken in the 5 candles before the move, a stop hunt followed by displacement; **near** when an untaken pool rests within one average candle range of it. Bullish zones are cyan, bearish pink. Order blocks have solid edges; FVGs dotted edges and a dotted 50% line. An FVG box always covers the full three-candle gap (candle 1 high to candle 3 low for a bullish one); the part later wicks have filled is shaded fainter, and the FVG disappears once 90% of it is filled; an order block disappears once a candle closes through it. Zones price has already revisited are drawn fainter. The 2 nearest of each kind are shown above and below the price.
 - **Spike times.** Some minutes of the day burst with activity almost every day, news or not, because a big market opens or resumes then. For gold that includes 6:00 AM and 10:30 AM Pakistan time, when the Shanghai markets open and come back from lunch. The app learns these minutes for each symbol from its last three weeks of 1-minute candles (about 30,000). A minute counts when its tick volume is at least 2× the 30 minutes before it on 70% of days or more, and its candles are typically 1.5× bigger than normal. Learning runs in small steps so the chip never freezes, and repeats every 6 hours or when you change pair.
   - The chart footer counts down to the next one ("Spike 6:00 PM in 7:05:53"). It turns solid amber in the last 2 minutes.
@@ -75,6 +74,20 @@ Installing needs no admin prompt (only the MT5 installer asks for one). Uninstal
   - Impact filter: **High**, **Med+** (default) or **All**. Each event shows a colour bar for its impact (red high, orange medium, yellow low), its currency, title, and the forecast and previous values. Days from the MT5 calendar also show the actual value once released; Forex Factory's feed has none.
   - It opens scrolled to the next release, which shows a countdown. A red "now" line separates released events from upcoming ones, and the day header stays pinned while you scroll.
   - The calendar is fetched in the background at most every 30 minutes and kept in `%APPDATA%\Forex Insight\news_cache.json`, so it still shows offline ("Offline · 9:40 AM"). Only an anonymous request is sent.
+- **Setups tab:** strategies that watch the market for you and tell you when a trade setup is complete. Every strategy has a switch and is off until you turn it on. **The app only alerts. It never opens, changes or closes a trade.**
+  - A strategy that is on shows how far the current setup has come, step by step, and what it waits for next ("Waiting for a pullback up to 1H resistance 3,584.88 – 3,595.61").
+  - **Trend Retest** looks for a break of structure on the small chart, at a main level of the big chart, in the direction of the trend. It reads closed candles only, so an alert never changes or disappears afterwards.
+    1. **Trend:** the 4H chart sets the direction. Lower highs and lower lows mean sells only, higher highs and higher lows buys only. The 1H and 30m don't have to agree: when they go the other way, that is the pullback. The alert names the charts that do agree ("4H + 1H trend").
+    2. **Level:** price pulls back to a main resistance (for a sell) or support (for a buy) of the 4H or 1H chart, one that turned price away at least twice, and respects it: no 15m candle closes through it.
+    3. **Break:** a 1m or 5m candle closes beyond the last swing of the pullback, a break of structure.
+    4. **Retest:** price moves away from the broken level, then comes back to it.
+    5. **Sweep:** not needed, with one exception. A new session often takes the last session's high or low first. So in the first 3 hours after Asia, London or New York opens, a sell waits if the last session's high is still untaken and within 40 pips (a buy: its low). Any other sweep is only shown ("Asia high swept").
+    6. **Candle:** a 1m or 5m reversal candle closes in the trend's direction: it engulfs the last pullback candle, leaves a long rejection wick at a new extreme, or closes strongly through the last candle. That close is the entry.
+  - **Stop and target:** the stop goes just beyond the retest's extreme, 20 to 40 pips from the entry; a setup that needs more is skipped. The target is 100 pips. A pip is $0.10 on gold (40 pips = $4.00), $0.01 on silver and the usual one on forex pairs. Oil, indices, crypto and stocks aren't priced in pips, so the strategy says "Not for this pair" there.
+  - **The alert:** the moment the entry candle closes, Windows shows a notification with the entry, stop and target, the charts that trend its way and the session high or low it swept, and for 3 minutes the chip shows **▼ SELL** or **▲ BUY** over the entry price. Click the notification to open the chart at the setup. If Windows' notifications are turned off for Forex Insight, the app shows its own card above the chip instead. The **Notify** and **Sound** buttons at the top of the tab switch these off; **Trade setup alerts** in the right-click menu is the same switch as Notify.
+  - An alert says **Fast market** when the average 5m candle is wider than the 40-pip stop. Ordinary movement can reach the stop then.
+  - **Recent setups** lists what the strategies found in the last 7 days and everything you were alerted to before, with the result in pips. Click one to see it on the chart. Results include the spread, and a candle that touches both stop and target counts as stopped.
+  - The strategies watch the chip's pair, whatever tab or timeframe is open, as long as the app and MetaTrader 5 are running. When a strategy is switched on, or the pair changes, it first reads the last week of candles, which takes about 15 seconds.
 - **News alerts on the chip:** for 5 minutes before a high-impact release for this symbol's currencies, and 2 minutes after, the percent change becomes a red countdown ("● 04:12"). This takes priority over the spike countdown. Turn it off with **High-impact news alerts** in the right-click menu.
 - **Day / Night theme:** **Theme: Auto · Day · Night** in the right-click menu, or the **sun/moon button** in the chart's header (top right, next to the full-screen button).
   - **Auto** (the default) follows Windows' app mode (Settings → Personalization → Colors) and switches by itself, within a second, when Windows does.
@@ -87,7 +100,7 @@ Installing needs no admin prompt (only the MT5 installer asks for one). Uninstal
   - The Sessions timeline draws no spike marks on a closed day, and the News tab says the market is closed.
 
   "Not trading" is judged from the symbol's own ticks (none for 10 minutes), so it also covers holidays and daily breaks. Crypto, which trades at weekends, keeps its weekend spikes.
-- **Right-click** opens the menu: Change pair, Reconnect, Dock next to tray, Account setup, Start with Windows, Spike-time alerts, High-impact news alerts, Theme, Check for updates, Exit.
+- **Right-click** opens the menu: Change pair, Reconnect, Dock next to tray, Account setup, Start with Windows, Spike-time alerts, High-impact news alerts, Trade setup alerts (while a strategy is on), Theme, Check for updates, Exit.
 - **Change pair** searches everything your broker offers. "oil" finds USOIL and UKOIL, "gold" finds XAUUSD, "nas" finds USTEC.
 - Drag the chip along the taskbar to move it. It hides while a fullscreen app is in front.
 
@@ -116,7 +129,9 @@ Use the **x64** Python, even on an ARM PC: the `MetaTrader5` package only exists
 | `onboarding.py` | First-run wizard (MT5 and demo-account checks). |
 | `mt5_detect.py` | Finds `terminal64.exe` and checks whether the account is demo or real. |
 | `widget.py` | The taskbar chip. |
-| `popup_views.py` | The flyout's Sessions and News tabs. |
+| `popup_views.py` | The flyout's Sessions, News and Setups tabs. |
+| `setups.py` | The trade-setup strategies, and the watcher that runs them on live candles. |
+| `notify.py` | Windows notifications, and the app's own card when Windows won't show them. |
 | `sessions.py` | Forex session hours with each city's daylight-saving rules; overlaps; market open/closed. |
 | `news.py` | Economic calendar feed: background fetch, disk cache, currency/impact filters. |
 | `chart_popup.py` | The hover candle chart, and the chart window / full screen. |

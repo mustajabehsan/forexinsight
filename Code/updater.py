@@ -262,14 +262,7 @@ class Updater:
         win.configure(bg=_rgb_hex(c["bg"]))
         tk.Label(win, text=text, bg=_rgb_hex(c["bg"]), fg=_rgb_hex(c["fg"]),
                  font=("Segoe UI", 10), padx=round(14 * s), pady=round(9 * s)).pack()
-        win.update_idletasks()
-        ax, ay, aw, _ = self.anchor()
-        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
-        sw = win.winfo_screenwidth()
-        x = min(max(0, ax + aw // 2 - w // 2), sw - w - round(8 * s))
-        win.geometry(f"+{x}+{ay - h - round(10 * s)}")
-        win.update_idletasks()
-        _round_corners(win, c["border"])
+        place_above(win, self.anchor(), s, c["border"])
         win.bind("<Button-1>", lambda e: self.hide_notice())
         if ms:
             win.after(ms, lambda w=win: self.hide_notice(w))
@@ -328,14 +321,7 @@ class Updater:
                 side="left", padx=(round(8 * s), 0))
         win.bind("<Escape>", lambda e: self._snooze(m, path, CLOSE_SNOOZE))
 
-        win.update_idletasks()
-        ax, ay, aw, _ = self.anchor()
-        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
-        sw = win.winfo_screenwidth()
-        x = min(max(0, ax + aw // 2 - w // 2), sw - w - round(8 * s))
-        win.geometry(f"+{x}+{max(0, ay - h - round(10 * s))}")
-        win.update_idletasks()
-        _round_corners(win, c["border"])
+        place_above(win, self.anchor(), s, c["border"])
 
     def _button(self, parent, text, c, command, primary=False):
         from chart_popup import _rgb_hex
@@ -357,6 +343,17 @@ class Updater:
             except tk.TclError:
                 pass
             self.prompt = None
+
+
+def place_above(win, chip, s, border):
+    """Put a finished borderless window above the chip (x, y, w, h), on screen."""
+    win.update_idletasks()
+    ax, ay, aw, _ = chip
+    w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+    x = min(max(0, ax + aw // 2 - w // 2), win.winfo_screenwidth() - w - round(8 * s))
+    win.geometry(f"+{x}+{max(0, ay - h - round(10 * s))}")
+    win.update_idletasks()
+    _round_corners(win, border)
 
 
 def _round_corners(win, border):

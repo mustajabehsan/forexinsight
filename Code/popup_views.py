@@ -1,4 +1,4 @@
-"""The flyout's Sessions and News tabs (the Chart tab lives in chart_popup.py).
+"""The flyout's Sessions, News and Setups tabs (the Chart tab lives in chart_popup.py).
 
 Each view draws into the content area between the view switcher and the
 footer, and handles its own clicks, wheel and hover. They borrow fonts,
@@ -9,13 +9,15 @@ import time
 from datetime import datetime
 
 import MetaTrader5 as mt5
-from PIL import Image, ImageDraw
+from PIL import Image
 
-from chart_popup import FastDraw
+from chart_popup import FastDraw, _font, clock, server_offset, server_time
 
 import sessions as S
 from common import save_config
+from context_menu import ICON_FONT, switch_sprite
 from news import AFTER_S, relevant_currencies
+from setups import SELL, STRATEGIES, WARM_S
 
 WINDOW_DAYS = 1           # today only (Pakistan time)
 
@@ -42,6 +44,33 @@ def _inside(r, x, y):
 class _View:
     def __init__(self, popup):
         self.p = popup
+        self.scroll = 0.0
+        self.target = None            # where a wheel scroll is gliding to
+        self._glide_t = None
+
+    def glide(self, max_scroll):
+        """Move the scroll towards the wheel's target, eased by elapsed time;
+        returns the (negative) offset to draw the content at."""
+        if self.target is not None:
+            self.target = min(max(self.target, 0), max_scroll)
+            t = time.perf_counter()
+            dt = min(t - (self._glide_t or t - 0.015), 0.1)
+            self._glide_t = t
+            self.scroll += (self.target - self.scroll) * (1 - 0.68 ** (dt / 0.015))
+            if abs(self.target - self.scroll) < 0.5:
+                self.scroll, self.target, self._glide_t = self.target, None, None
+            else:
+                self.p.root.after(15, self.p._redraw)
+        self.scroll = min(max(self.scroll, 0), max_scroll)
+        return -round(self.scroll)
+
+    def scrollbar(self, layer, content_h):
+        lw, lh = layer.size
+        if content_h > lh:
+            s = self.p.s
+            bar_h = max(round(20 * s), round(lh * lh / content_h))
+            by = round((lh - bar_h) * min(self.scroll / (content_h - lh), 1))
+            self.p._paste_pill(layer, (lw - round(3 * s), by, lw, by + bar_h), self.p.c["border"], 2)
 
     def segmented(self, img, d, x, y, h, items, selected, hover_key, font):
         """Small segmented control; returns [(key, rect)]."""
@@ -286,9 +315,6 @@ class NewsView(_View):
 
     def __init__(self, popup):
         super().__init__(popup)
-        self.scroll = 0.0
-        self.target = None            # where a wheel scroll is gliding to
-        self._glide_t = None
         self.auto = True              # keep the next event in view until the user scrolls
         self.seg_rects = []
         self.hover_seg = None
@@ -445,19 +471,7 @@ class NewsView(_View):
             target = max_scroll if next_y is None else max(0, next_y - day_h - ev_h // 2)
             self.scroll = min(target, max_scroll)
             self.target = None
-        if self.target is not None:
-            # glide towards the wheel's target, eased by elapsed time
-            self.target = min(max(self.target, 0), max_scroll)
-            t = time.perf_counter()
-            dt = min(t - (self._glide_t or t - 0.015), 0.1)
-            self._glide_t = t
-            self.scroll += (self.target - self.scroll) * (1 - 0.68 ** (dt / 0.015))
-            if abs(self.target - self.scroll) < 0.5:
-                self.scroll, self.target, self._glide_t = self.target, None, None
-            else:
-                p.root.after(15, p._redraw)
-        self.scroll = min(max(self.scroll, 0), max_scroll)
-        off = -round(self.scroll)
+        off = self.glide(max_scroll)
 
         today = datetime.fromtimestamp(now, S.PKT).date()
         ptr = p.pointer
@@ -565,10 +579,317 @@ class NewsView(_View):
             push = min(0, (nxt_day + off - day_h) if nxt_day is not None else 0)
             day_header(push, pinned)
 
-        # scrollbar
-        if self._content_h > lh:
-            frac = lh / self._content_h
-            bar_h = max(round(20 * s), round(lh * frac))
-            by = round((lh - bar_h) * (self.scroll / max(1, self._content_h - lh)))
-            p._paste_pill(layer, (lw - round(3 * s), by, lw, by + bar_h), c["border"], 2)
+        self.scrollbar(layer, self._content_h)
         img.paste(layer, (x0, top))
+
+
+# Setups -------------------------------------------------------------------------
+class SetupsView(_View):
+    """The trade-setup strategies: a card each with its switch, how far the
+    current setup has come and what it waits for, then the setups of the last
+    week, below or, in a wide window, beside them. A click on one of those
+    shows it on the chart."""
+
+    TWO = 1100                    # from this width: two columns
+    WIDE = 760                    # from this column width each step has its facts below it
+    MAX_W = 900                   # a wider column would only pull its contents apart
+
+    def __init__(self, popup):
+        super().__init__(popup)
+        s = popup.s
+        self.hits = []            # [(rect, action)]: everything clickable, as last drawn
+        self.f_icon = _font(ICON_FONT, round(9.5 * s))
+        self.f_check = _font(ICON_FONT, round(6.5 * s))
+
+    # input --------------------------------------------------------------------
+    def press(self, x, y):
+        for r, action in self.hits:
+            if _inside(r, x, y):
+                action()
+                return True
+        return False
+
+    def wheel(self, steps, x, y):
+        self.target = (self.scroll if self.target is None else self.target) - steps * 72 * self.p.s
+        return True
+
+    def cursor(self, x, y):
+        return "hand2" if any(_inside(r, x, y) for r, _ in self.hits) else ""
+
+    def _flip(self, key):
+        self.p.cfg[key] = not self.p.cfg.get(key, True)
+        save_config(self.p.cfg)
+
+    # words --------------------------------------------------------------------
+    @staticmethod
+    def _clock(t):
+        return clock(server_time(t))
+
+    @staticmethod
+    def _when(t):
+        """'Today 2:35 PM', 'Mon 2:35 PM' or '15 Dec 2:35 PM' of a server time."""
+        dt = server_time(t)
+        days = (datetime.now(S.PKT).date() - dt.date()).days
+        day = "Today" if days == 0 else dt.strftime("%a" if days < 7 else "%d %b")
+        return f"{day} {clock(dt)}"
+
+    @staticmethod
+    def pips(v):
+        return ("+" if v >= 0 else "\u2212") + f"{abs(v):.0f} pips"
+
+    def _money(self, pips):
+        """A pip distance as a price distance: '$4.00' for gold, '0.0040' for EUR/USD."""
+        w, info = self.p.setups, self.p.feed.info
+        text = self.p.fmt(pips * w.pip)
+        return "$" + text if info.currency_profit == "USD" and w.pip >= 0.01 else text
+
+    def status(self):
+        w, c = self.p.setups, self.p.c
+        if w is None:
+            return "", None
+        tick = self.p.get_tick()
+        for su in w.active():
+            if tick:
+                v = su.pips(tick["bid"], tick["ask"])
+                return f"{su.word} from {self.p.fmt(su.entry)}: {self.pips(v)}", c["up" if v >= 0 else "down"]
+        if not w.any_on:
+            return "No strategy is switched on", c["dim"]
+        week = [su for su in w.recent() if su.time > w.now - WARM_S]
+        if w.state != "live" or not week:
+            return ("No setups in the last 7 days" if w.state == "live" else ""), c["dim"]
+        won, lost = (sum(su.status == k for su in week) for k in ("target", "stopped"))
+        return f"Last 7 days: {len(week)} setups, {won} hit target, {lost} stopped", c["dim"]
+
+    def _state(self, st):
+        """(pill text, pill colour, message) of a strategy that is switched on;
+        message None: it is running, show its steps."""
+        p, w, c = self.p, self.p.setups, self.p.c
+        if not p.feed.connected:
+            return "Offline", c["faint"], "MetaTrader 5 is not connected"
+        if w.state == "unsupported":
+            return "Not for this pair", c["faint"], \
+                f"{p.cfg.get('label')} isn't priced in pips. Works on gold, silver and forex pairs."
+        if w.state == "history":
+            return "Loading", c["faint"], "Waiting for MetaTrader 5 to download this pair's candles"
+        run = w.runner(st.key)
+        if w.state != "live" or run is None:
+            return "Loading", c["faint"], f"Reading the last week of candles: {w.progress:.0%}"
+        su = run.engine.live
+        if su:
+            return f"{su.word} open", c["down" if su.side == SELL else "up"], None
+        if S.feed_closed(w.now - server_offset()):
+            return "Market closed", c["faint"], None
+        return "Watching", c["up"], None
+
+    # drawing ------------------------------------------------------------------
+    def render(self, img, d, area):
+        p, c, s = self.p, self.p.c, self.p.s
+        x0, y0, x1, y1 = area
+        self.hits = []
+        w = p.setups
+        if w is None:
+            return
+        two, gutter = x1 - x0 >= self.TWO * s, round(28 * s)
+        col_w = min((x1 - x0 - gutter) // 2 if two else x1 - x0, round(self.MAX_W * s))
+        self.wide = col_w >= self.WIDE * s
+        # heading, with the alert switches on the right
+        h = round(22 * s)
+        cy = y0 + h / 2
+        d.text((x0, cy), "Strategies", font=p.f_tab, fill=c["fg"], anchor="lm")
+        right = x0 + col_w
+        for key, label, icons in (("setup_sound", "Sound", "\ue767\ue74f"),
+                                  ("setup_notify", "Notify", "\uea8f\ue7ed")):
+            on = p.cfg.get(key, True)
+            bw = round(p.f_small.getlength(label) + 30 * s)
+            r = (right - bw, y0, right, y0 + h)
+            hot = p.pointer and _inside(r, *p.pointer)
+            p._paste_pill(img, r, c["tab_on"] if on else c["tab_hover"] if hot else c["track"], 6)
+            col = c["tab_on_fg"] if on else c["fg"] if hot else c["dim"]
+            d.text((r[0] + round(13 * s), cy), icons[0 if on else 1], font=self.f_icon, fill=col, anchor="mm")
+            d.text((r[0] + round(23 * s), cy), label, font=p.f_small, fill=col, anchor="lm")
+            self.hits.append((r, lambda k=key: self._flip(k)))
+            right -= bw + round(6 * s)
+
+        # everything else scrolls: the strategies' cards and the recent setups
+        cards = [(st, self._state(st) if w.is_on(st.key) else None) for st in STRATEGIES]
+        recent = [] if w.state == "loading" else w.recent()
+        gap, row_h = round(8 * s), round(24 * s)
+        cards_h = sum(self._card_h(state) + gap for _, state in cards)
+        table_h = round(26 * s) + max(1, len(recent)) * row_h
+        top = y0 + h + round(8 * s)
+        if two:
+            columns = [((x0, top, col_w, y1 - top), cards, None, cards_h),
+                       ((x0 + col_w + gutter, y0, col_w, y1 - y0), (), recent, table_h)]
+        else:
+            columns = [((x0, top, col_w, y1 - top), cards, recent, cards_h + table_h)]
+        self.glide(max(0, *(content - org[3] for org, _, _, content in columns)))
+        for org, some, rows, content in columns:       # one scroll moves both, each to its end
+            self._org = org
+            cx, cy, lw, lh = org
+            layer = Image.new("RGB", (lw, lh), c["bg"])
+            ld = FastDraw(layer)
+            y = -min(round(self.scroll), max(0, content - lh))
+            for st, state in some:
+                self._card(layer, ld, y, lw, st, state)
+                y += self._card_h(state) + gap
+            if rows is not None:
+                self._recent(layer, ld, y, lw, rows, row_h)
+            self.scrollbar(layer, content)
+            img.paste(layer, (cx, cy))
+
+    def _hit(self, rect, action):
+        """Make a part of the scrolling layer clickable; True if the pointer is on it."""
+        ox, oy, lw, lh = self._org
+        r = (ox + rect[0], oy + max(0, rect[1]), ox + rect[2], oy + min(lh, rect[3]))
+        if r[3] <= r[1]:
+            return False
+        self.hits.append((r, action))
+        return bool(self.p.pointer and _inside(r, *self.p.pointer))
+
+    def _card_h(self, state):
+        s = self.p.s
+        if state is None:
+            return round(52 * s)
+        return round((66 if state[2] else 130 if self.wide else 122) * s)
+
+    def _card(self, layer, d, y, w, st, state):
+        """One strategy. state None: switched off."""
+        p, c, s = self.p, self.p.c, self.p.s
+        h, pad = self._card_h(state), round(12 * s)
+        if y > layer.height or y + h < 0:
+            return
+        bg = _mix(c["bg"], c["track"], 0.75)
+        p._paste_pill(layer, (0, y, w - round(6 * s), y + h), bg, 7)
+        w -= round(6 * s)
+        cy = y + round(17 * s)
+        d.text((pad, cy), st.name, font=p.f_tab, fill=c["fg"] if state else c["dim"], anchor="lm")
+        sw = switch_sprite(s, bool(state), c["tab_on"], c["tab_on_fg"], c["dim"])
+        sx, sy = w - pad - sw.width, round(cy - sw.height / 2)
+        layer.paste(sw, (sx, sy), sw)
+        self._hit((sx - pad, y, w, sy + sw.height + round(6 * s)), lambda: self.p.setups.toggle(st.key))
+        room = w - pad * 2
+        if state is None:
+            d.text((pad, y + round(35 * s)), _fit(p.f_axis, st.about, room), font=p.f_axis,
+                   fill=c["dim"], anchor="lm")
+            return
+        # what it is doing
+        text, col, message = state
+        px = pad + p.f_tab.getlength(st.name) + round(10 * s)
+        r = (px, cy - round(7 * s), px + p.f_small.getlength(text) + round(23 * s), cy + round(7 * s))
+        p._paste_pill(layer, r, _mix(bg, col, 0.2), 7)
+        dot = round(2.5 * s)
+        dx = r[0] + round(9 * s)
+        p._paste_pill(layer, (dx - dot, cy - dot, dx + dot, cy + dot), col, 2.5)
+        d.text((r[0] + round(16 * s), cy), text, font=p.f_small, fill=_mix(col, c["fg"], 0.25), anchor="lm")
+        ru = st.rules
+        plan = f"Stop up to {ru.stop_max:.0f} pips, target {ru.target:.0f} pips"
+        if p.setups.state not in ("off", "unsupported") and p.feed.info:
+            plan = (f"Stop up to {ru.stop_max:.0f} pips ({self._money(ru.stop_max)})  \u00b7  "
+                    f"Target {ru.target:.0f} pips ({self._money(ru.target)})")
+        d.text((pad, y + round(33 * s)), _fit(p.f_axis, plan, room), font=p.f_axis, fill=c["dim"], anchor="lm")
+        if message:
+            d.text((pad, y + round(51 * s)), _fit(p.f_axis, message, room), font=p.f_axis,
+                   fill=c["fg"], anchor="lm")
+            return
+
+        # the steps: done, the one it is waiting for, still to come
+        run = p.setups.runner(st.key)
+        steps = run.engine.steps(p.fmt, self._clock)
+        n, ny = len(steps), y + round(54 * s)
+        wide = self.wide
+        edge = round((70 if wide else 18) * s)
+        xs = [pad + edge + k * (w - 2 * (pad + edge)) / (n - 1) for k in range(n)]
+        rr = round(6 * s)
+        ring = max(1, round(1.4 * s))
+        for k in range(n - 1):
+            ahead = steps[k + 1][1] == "todo"
+            d.rectangle((round(xs[k] + rr + 3 * s), ny, round(xs[k + 1] - rr - 3 * s), ny + max(0, round(s) - 1)),
+                        fill=c["border"] if ahead else _mix(bg, c["tab_on"], 0.75))
+        for x, (name, how, note, _) in zip(xs, steps):
+            box = (round(x) - rr, ny - rr, round(x) + rr, ny + rr)
+            inner = (box[0] + ring, box[1] + ring, box[2] - ring, box[3] - ring)
+            if how == "done":
+                p._paste_pill(layer, box, c["tab_on"], 6)
+                d.text((round(x), ny), "\ue73e", font=self.f_check, fill=c["tab_on_fg"], anchor="mm")
+            else:
+                p._paste_pill(layer, box, c["tab_on"] if how == "now" else c["faint"], 6)
+                p._paste_pill(layer, inner, bg, 6)
+                if how == "now":
+                    k3 = round(3 * s)
+                    p._paste_pill(layer, (round(x) - k3, ny - k3, round(x) + k3, ny + k3), c["tab_on"], 3)
+                elif how == "none":
+                    d.line((round(x - 2.5 * s), ny, round(x + 2.5 * s), ny), fill=c["faint"], width=ring)
+            d.text((x, ny + round(14 * s)), name, font=p.f_small, anchor="mm",
+                   fill=c["fg"] if how == "now" else c["dim"] if how in ("done", "none") else c["faint"])
+            if wide and note:
+                d.text((x, ny + round(26 * s)), note, font=p.f_small, fill=c["faint"], anchor="mm")
+
+        # what it waits for, or the open trade
+        su = run.engine.live
+        y1, y2 = y + round((101 if wide else 89) * s), y + round((116 if wide else 105) * s)
+        if su:
+            fmt = p.fmt
+            line = (f"{su.word} from {fmt(su.entry)}  \u00b7  stop {fmt(su.stop)} ({su.risk:.0f} pips)  \u00b7  "
+                    f"target {fmt(su.target)}")
+            sub = f"{su.candle} candle on {su.tf}, {self._when(su.time)}"
+            if su.fast:
+                sub += f"  \u00b7  fast market: 5m candles average {su.candle5:.0f} pips"
+            sub = "  \u00b7  ".join([sub, *su.why])
+            self._hit((0, y + round(44 * s), w, y + h), lambda: p.show_setup(su))
+        else:
+            line = next((t for _, how, _, t in steps if how == "now"), "")
+            facts = [note for _, how, note, _ in steps if note and (how == "done" or steps[0][1] == "now")]
+            sub = "" if wide else "   \u00b7   ".join(facts)
+        if not sub:
+            y1 = (y1 + y2) // 2
+        d.text((pad, y1), _fit(p.f_axis, line, room), font=p.f_axis, fill=c["fg"], anchor="lm")
+        if sub:
+            d.text((pad, y2), _fit(p.f_small, sub, room), font=p.f_small,
+                   fill=c["spike"] if su and su.fast else c["dim"], anchor="lm")
+
+    def _recent(self, layer, d, y, w, rows, row_h):
+        """The setups of the last week and every one alerted before, newest first."""
+        p, c, s = self.p, self.p.c, self.p.s
+        w -= round(6 * s)
+        cy = y + round(11 * s)
+        if rows or p.setups.state in ("off", "live"):
+            d.text((0, cy), "Recent setups", font=p.f_tab, fill=c["fg"], anchor="lm")
+        if not rows:
+            text = {"off": "Switch a strategy on to look for setups",
+                    "live": "None in the last 7 days"}.get(p.setups.state, "")
+            d.text((0, y + round(26 * s) + row_h / 2), text, font=p.f_axis, fill=c["dim"], anchor="lm")
+            return
+        # columns: side, time, entry, stop, target, result (right aligned)
+        x_time, x_res = round(44 * s), w - round(6 * s)
+        x_entry = x_time + round(96 * s)
+        step = (x_res - round(74 * s) - x_entry) / 3
+        cols = [x_entry + round(k * step) for k in range(3)]
+        for x, name in zip(cols, ("Entry", "Stop", "Target")):
+            d.text((x, cy), name, font=p.f_small, fill=c["faint"], anchor="lm")
+        d.text((x_res, cy), "Result", font=p.f_small, fill=c["faint"], anchor="rm")
+        y += round(24 * s)
+        tick = p.get_tick()
+        open_now = p.setups.active()
+        for su in rows:
+            if -row_h < y < layer.height:
+                if self._hit((0, y, w, y + row_h - 1), lambda su=su: p.show_setup(su)):
+                    p._paste_pill(layer, (0, y, w, y + row_h), c["band"], 5)
+                cy = y + row_h / 2
+                col = c["down" if su.side == SELL else "up"]
+                p._paste_pill(layer, (round(4 * s), round(cy - 7.5 * s), round(36 * s), round(cy + 7.5 * s)),
+                              _mix(c["bg"], col, 0.85), 4)
+                d.text((round(20 * s), cy), su.word, font=p.f_small, fill=(255, 255, 255), anchor="mm")
+                d.text((x_time, cy), self._when(su.time), font=p.f_axis, fill=c["fg"], anchor="lm")
+                for x, v, k in zip(cols, (su.entry, su.stop, su.target), ("fg", "dim", "dim")):
+                    d.text((x, cy), p.fmt(v), font=p.f_axis, fill=c[k], anchor="lm")
+                live = any(su is o for o in open_now)
+                if su.status == "active" and not (live and tick):
+                    # no price right now, or its strategy is off
+                    text, col = "Open" if live else "Not followed", c["faint"]
+                else:
+                    v = su.pips(tick["bid"], tick["ask"]) if live else su.pips()
+                    text, col = self.pips(v), c["up" if v >= 0 else "down"]
+                    if live:
+                        text = "Open  " + text
+                d.text((x_res, cy), text, font=p.f_tag, fill=col, anchor="rm")
+            y += row_h

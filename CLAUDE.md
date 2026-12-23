@@ -1,13 +1,13 @@
 # Forex Insight: developer notes for Claude
 
-Forex Insight is a Windows taskbar app. A small price chip sits on the taskbar and shows a live MetaTrader 5 price. Hovering it opens a flyout with an interactive candle chart and Sessions and News tabs. The chart can also open as a normal window or go full screen. It's built with Python 3.11, Tkinter, Pillow, numpy and the `MetaTrader5` package. It ships as a PyInstaller exe inside an Inno Setup installer and updates itself from mustajabsolutions.com.
+Forex Insight is a Windows taskbar app. A small price chip sits on the taskbar and shows a live MetaTrader 5 price. Hovering it opens a flyout with an interactive candle chart and Sessions, News and Setups tabs. The chart can also open as a normal window or go full screen. The owner's trading strategies run in the background and send a notification when a trade setup is complete. It's built with Python 3.11, Tkinter, Pillow, numpy and the `MetaTrader5` package. It ships as a PyInstaller exe inside an Inno Setup installer and updates itself from mustajabsolutions.com.
 
 **Read `Code/README.md` first.** It documents every user-facing feature, the build, and the update and release process. This file covers how the code works and the traps found while building it.
 
 The owner trades gold (broker symbol `XAUUSDm` on Exness, server time = UTC+0) and lives in Pakistan (PKT = UTC+5). Times shown in the UI are Pakistan time. They want features "implemented professionally": verify them against live MT5 data, and keep the visual polish consistent with what already exists.
 
-> **After every code change, also update the owner's installed copy.** The owner uses the installed app (Start menu / Windows search opens `Installed Software\ForexInsight.exe`), not the source. Once a change is verified, rebuild and reinstall, then confirm the new exe is running:
-> 1. `powershell -ExecutionPolicy Bypass -File Code\build\build.ps1` (about 25 minutes on this ARM VM)
+> **After every code change, also update the owner's installed copy.** The owner uses the installed app (Start menu / Windows search opens `%LOCALAPPDATA%\Programs\Forex Insight\ForexInsight.exe`), not the source. Once a change is verified, rebuild and reinstall, then confirm the new exe is running:
+> 1. `powershell -ExecutionPolicy Bypass -File Code\build\build.ps1` (5 to 25 minutes on this ARM VM)
 > 2. `powershell -ExecutionPolicy Bypass -File Code\build\reinstall.ps1`: it stops the app, installs silently over it with settings kept, and the installer restarts it.
 >
 > Run both in a Terminal-panel tab (`run_in_terminal`), not the sandboxed shell: the installer writes HKCU and the Start menu. Raise `APP_VERSION` for user-visible features. This only updates this PC; publishing to users is a separate step that needs the owner's go-ahead.
@@ -18,8 +18,9 @@ The owner trades gold (broker symbol `XAUUSDm` on Exness, server time = UTC+0) a
 forex-insight/
   Code/                 source (this is the project; run.bat starts it from source)
   Installer/            built setups + latest.json (ForexInsight-Setup-<ver>.exe)
-  Installed Software/   the owner's own installed copy (Start menu / Windows search opens THIS)
 ```
+
+The owner's installed copy is in `%LOCALAPPDATA%\Programs\Forex Insight\`, the setup's default folder. (It used to be `Installed Software\` in this folder; that is gone.)
 
 | File | Role |
 |---|---|
@@ -27,7 +28,9 @@ forex-insight/
 | `common.py` | `APP_VERSION` (the only version source), config load/save (`%APPDATA%\Forex Insight\config.json`), `resource_path`, startup registration |
 | `widget.py` | `TaskbarWidget` (the chip), `Mt5Feed`, `ChipRenderer`, `Theme`. `tick()` is the main loop (polls MT5, steps SpikeClock, refreshes news). `compose()` builds the chip text, including news and spike alert countdowns. `keep_on_top()` keeps the chip above the taskbar |
 | `chart_popup.py` | `ChartPopup`: flyout, chart window and full screen. All chart drawing, the ICT/SMC overlays, input handling and the GDI blit |
-| `popup_views.py` | `SessionsView` and `NewsView`: the non-chart tabs, drawn into an area that `ChartPopup` hands them |
+| `popup_views.py` | `SessionsView`, `NewsView` and `SetupsView`: the non-chart tabs, drawn into an area that `ChartPopup` hands them |
+| `setups.py` | Trade setups: the strategies (`STRATEGIES`, `TrendRetest`, `Rules`) and `SetupWatcher`, which runs the enabled ones from the chip's tick |
+| `notify.py` | `Toasts`: Windows notifications through ctypes, clickable; `show_card()`: our own card when Windows refuses one |
 | `session_liquidity.py` | Last Asian/London/NY session and previous-day highs and lows, plus when each was swept |
 | `sessions.py` | Session hours with hand-written DST rules (us/eu/au; tzdata isn't bundled), overlaps, market open, `pk_clock`, `span` |
 | `spikes.py` | Learns recurring high-activity minutes from 30k one-minute bars (`SpikeClock.step` loads 2,000 bars per tick) |
@@ -65,6 +68,7 @@ forex-insight/
     - A zone only shows with liquidity confluence: **sweep** when the opposite pool was taken within the 5 candles before, or **near** when a resting pool is within 1 ATR.
   - **Session H/L** (`chart_session_liq`, on by default): `session_liquidity.compute(m5, d1, offset)`, refreshed every 20 s. Levels at the same price are grouped into one tag.
   - **Spike markers** (`chart_spikes`): amber bands with ⚡ on spike minutes, plus a footer countdown pill that doubles as the toggle.
+  - **Setups** (`chart_setups`, on by default, the toggle is only there while a strategy is on): `_draw_setups()` on 1m to 1H charts. See the next section.
 - **Weekends / closed markets.**
   - `sessions.market_open()` covers the weekly close (Friday 17:00 to Sunday 17:00 New York).
   - `sessions.feed_closed(tick_utc)` means no tick for 10 minutes: weekends, holidays and daily breaks, for any symbol.
@@ -75,6 +79,27 @@ forex-insight/
   - **`learn_offset()` must never trust a frozen tick.** Its age grows all weekend and lands near a half-hour multiple every 30 minutes. The old rule accepted that and saved −10.5 h on the owner's PC, which shifted the spikes, the session H/L and the candle times.
   - Now, with the market open, it learns only from a tick that has just arrived (same symbol, new time, within 90 s of a half-hour offset).
   - At the weekend it judges a tick that has been frozen for a minute, once, against `sessions.last_close()`. It accepts it only if the tick was printed in the last 15 minutes before the close, and that repairs a bad saved offset.
+
+## Trade setups (`setups.py`, `notify.py`)
+
+The owner describes a strategy in words and it is coded as an engine. Trend Retest is the first; expect more. The module docstring has its six steps, `Rules` every number.
+
+- **To add a strategy**, write an engine with `TrendRetest`'s methods (`frame`, `on_bar`, `track`, `steps`, `marks`, `live`) and list it in `STRATEGIES`. The tab, chart, chip, notification and menu take it from there.
+- **Config.** `cfg["setups"][key]` is a strategy's switch, **off by default**. `setup_notify` (notification and chip alert), `setup_sound` and `chart_setups` default to True. Setups the user was alerted to are kept in `%APPDATA%\Forex Insight\setups.json`.
+- **An alert must never repaint.** An engine gets closed candles only, oldest first, 5m before 1m when both close together. A swing counts only after the candles that confirm it have closed. Warm-up, live watch and replay run the same code, so a replay gives exactly the alerts that would have been sent. Test a rule change that way: replay months of 1m candles, then check that `SetupWatcher` fed tick by tick finds the same setups.
+- **Sell form.** `Side` negates and mirrors the prices for a buy, so the rules are written once, for a sell. State is kept as times and prices, never as candle indexes: the arrays get trimmed.
+- **Sessions.** `TrendRetest.pools` holds the high and low of the last two sessions (Asia, London, New York; each range ends where the next session opens). Session times need the broker offset, so the watcher passes `server_offset()` to the engine and starts over when it changes. A test must set `chart_popup._server_offset` itself (this broker: 0): its default is 2 h.
+- **`SetupWatcher.step()`** does at most one MT5 fetch or about 12 ms of replay per tick (the GIL, see below). It replays the last 7 days first (10 to 15 s), then fetches a timeframe each time one of its candles closes; a closed candle is in the engine within about half a second. A new symbol, switch or connection (`Mt5Feed.session`) starts over from history. An unexpected exception lands in `.error` and it starts over after 15 s.
+- **Pips.** `pip_size()`: gold $0.10, silver $0.01, forex as usual, anything else None (the strategy doesn't run there). The $0.10 is the usual meaning for gold but an assumption: the owner said "40 pips", not dollars.
+- **What is the owner's and what isn't.** Stop at most 40 pips, target 100, the timeframes and the order of the steps are theirs. The other numbers in `Rules` translate their words ("main level", "good candle") and may be tuned.
+- **Don't turn the owner's sentences into hard conditions.** They found the first version (1.5.0) too strict: it needed the 4H, 1H and 30m trends to agree and waited for every nearby sweep. The core is a small-timeframe break of structure at a main 4H/1H level, with the trend. The 4H trend leads, and a sweep matters mostly when a session opens.
+- **It has no proven edge; don't present it as profitable.** Replay on gold, 1m candles from September to December 2026: 196 setups (13 a week), 20% reached the target (break-even is about 22%), -2.9 pips on average, give or take 3.7. Random entries with the 4H trend, at the same hours and with the same stops, did the same: 19%, -3.3 pips. The strict 1.5.0 rules: 60 setups, 17%, -8.6 pips.
+  - Extra conditions were tried on 1m, 5m (16 months) and 15m candles (2024-25): agreeing trends, 4H or 1H levels only, more tests, a session sweep, bigger swings, time of day. None helped on all of them, so none is a rule. Rejection-wick entries did worse on all three, but they are few and leaving them out didn't change the result. Check a new condition on all three before adding it.
+  - None of 12 other stop/target sizes made money with the old rules. The average 5m candle was often wider than the 40-pip stop, which is why an alert can say "Fast market" (`Setup.fast`).
+- **Toasts** are WinRT calls on one thread of `Toasts`' own; the chip's tick collects "shown", "clicked" and "failed" with `poll()`. A click opens the chart window at the setup (`TaskbarWidget.show_setup`).
+  - `IToastNotifier.Setting` fails with "Element not found" until an app ID has shown its first toast. That means unknown, not turned off.
+  - While nobody is at the PC, Windows leaves a toast up and queues the next one behind it, so `_show()` hides an older one first.
+  - An event handler must live as long as its toast can be clicked (`_kept`). Freed too early, a click crashes the app.
 
 ## Day / Night theme
 
@@ -95,6 +120,7 @@ forex-insight/
 - **MetaTrader5 calls hold the GIL.** Don't put them in threads; split heavy history loads across ticks, as `SpikeClock.step` does. Network I/O (news, updater) is fine on threads.
 - **Never write `config.json` with a BOM.** PowerShell's `Set-Content`/`Out-File` add one, `json.load` then fails, and the app silently falls back to defaults and overwrites the user's settings. Edit it with Python (`json.dump`), never with Windows PowerShell 5.1.
 - **In this environment the Bash tool mangles backslashes** in heredocs and sed: `\\` is halved and `\u` can become something else. For edits that contain backslashes, write a Python patch script or use the Edit tool, and use `chr(92)` if needed. After any scripted patch, scan for control characters. The README once got a TAB inside `C:\path\to`.
+- **`sed -i` in Git Bash strips the CRs** from the CRLF files (`chart_popup.py`, `widget.py`, `updater.py` and others), and the diff then shows the whole file. Use the Edit tool, or Python in binary mode.
 - **The single-instance mutex**: stop the running app before starting another. From source it's `python main.py` (look it up via `Win32_Process` CommandLine); installed, it's `ForexInsight.exe`.
 - **Compile MetaEditor via PowerShell `Start-Process`.** Git Bash rewrites the `/compile:` argument.
 - **Forex Factory's website is behind Cloudflare. Don't scrape or bypass it.** Use only the public JSON feed `nfs.faireconomy.media/ff_calendar_thisweek.json`. `nextweek.json` returns 404 until it's published.
@@ -106,7 +132,11 @@ forex-insight/
 - **Run from source:** `Code\run.bat`, or `python main.py` from `Code`. Add `--setup` to rerun the wizard. You must restart the app (stop the old process first) to see changes. Python is at `C:\Users\Mustajab\AppData\Local\Programs\Python\Python311\python.exe`.
 - **This PC is Windows 11 on ARM64 (a VM).** Python must be the **x64** build (`winget install Python.Python.3.11 --architecture x64`): the `MetaTrader5` package only ships `win_amd64` wheels, and the app ships as x64 anyway. It runs under emulation. `build\python.ps1` finds that Python for the build scripts, ignoring PATH and the Microsoft Store `python` alias; set `FOREX_INSIGHT_PYTHON` to override it. Inno Setup is at `%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe`. MT5 is at `C:\Program Files\MetaTrader 5`.
 - **Verify drawing offline.** Write a scratch script that builds `ChartPopup(None, feed, cfg, scale, light, fmt, get_tick, ...)` with a `SimpleNamespace` feed, sets `p.rates = mt5.copy_rates_from_pos(...)`, then calls `p.render().save(...)`, and look at the PNG. For other sizes: `p._resize_views(W); p.state = "window"; p._layout(W, H)`. Patch `save_config` to a no-op in tests.
-- **Verify window behaviour** with a real `tk.Tk()` root, after `set_dpi_aware()`. Drive `_show()`, `toggle_max()`, `win.state(...)` and `toggle_full()` with `root.after` steps, read `winfo_*` and window styles, and use `ImageGrab` for screenshots. The owner has 2 monitors: the primary at 1920×1200 and a second to its left at 1920×1080. Display scale is 150%.
+- **Verify window behaviour** with a real `tk.Tk()` root, after `set_dpi_aware()`. Drive `_show()`, `toggle_max()`, `win.state(...)` and `toggle_full()` with `root.after` steps, read `winfo_*` and window styles, and use `ImageGrab` for screenshots. The owner has 2 monitors: the primary at 1920×1200 and a second to its left at 1920×1080. Display scale is 150%. (On 2026-12-22 only the primary was connected, at 100%, so check both scales.)
+- **Test the real widget without touching the owner's settings:** point `APPDATA` at a temporary folder before importing `common`, then run `TaskbarWidget` on live MT5, or on recorded candles through a fake `MetaTrader5` module and a patched `time.time`. Traps in such tests:
+  - `event_generate` clicks need a real `time=`; without it two clicks in a row count as a double-click.
+  - While the display sleeps, Windows draws no toasts and ignores clicks on them. Wake it first.
+  - `FastDraw` keys its text masks by `id(font)`. The app creates its fonts once, but a test that builds several `ChartPopup`s must clear `FastDraw._cache` in between, or text shows up in the wrong size.
 - **Performance budget** at 1920×1128: about 9 ms to render and about 4.5 ms for the DIB, so 60 fps. Profile with `cProfile` before adding per-frame work. Cache anything derived from candles by a key such as `(tf, len, last time)`.
 
 ## Build, install, release
@@ -114,9 +144,9 @@ forex-insight/
 - **Build:** `powershell -ExecutionPolicy Bypass -File Code\build\build.ps1` → `Installer\ForexInsight-Setup-<APP_VERSION>.exe`. New modules are picked up automatically through imports; check `%TEMP%\ForexInsightBuild\work\ForexInsight\PYZ-00.toc` if in doubt.
 - **Reinstall the owner's copy** after a build, so Windows search opens the new version. `build\reinstall.ps1` does all of this. By hand:
   1. Stop `ForexInsight.exe`.
-  2. Run the setup with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="C:\Github Projects\forexinsight\Installed Software"` and wait only for the installer process (`$p.WaitForExit()`), not `Start-Process -Wait`. That also waits for the app the installer launches, and hangs.
+  2. Run the setup with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` (it finds the folder it was installed in) and wait only for the installer process (`$p.WaitForExit()`), not `Start-Process -Wait`. That also waits for the app the installer launches, and hangs.
 - **Release to users:** bump `APP_VERSION` in `common.py`, then run `build\publish.ps1 -Notes "..." -Server ubuntu@<ip> -Key <pem>`. It uploads the installer first and `latest.json` last. Installed apps notice it within 6 hours; 1.4.0 and later ask the user first (1.1.0 to 1.3.x install silently). Never overwrite an installer version that `latest.json` already references; bump the version instead.
-- **Status (2026-12-21):** 1.4.1 is **published** (1.4.0 before it). The server (AWS, ubuntu@54.84.118.251) serves `/var/www/downloads` at `https://(www.)mustajabsolutions.com/download/` through `/etc/nginx/snippets/forexinsight-downloads.conf`, included in the mustajabsolutions.com site config (set up by `build/server-setup.sh`). The website runs from `/var/www/Mustajab-Solutions` with pm2 (`mustajabsolutions`); it runs branch `main`, which includes the Forex Insight product page and /downloads. The server's GitHub token is dead, so push branches to the server repo over SSH. Each further upload still needs the owner's go-ahead.
+- **Status (2026-12-22):** 1.4.1 is **published** (1.4.0 before it). 1.5.1 is built and installed on this PC, but not published (neither is 1.5.0). The server (AWS, ubuntu@54.84.118.251) serves `/var/www/downloads` at `https://(www.)mustajabsolutions.com/download/` through `/etc/nginx/snippets/forexinsight-downloads.conf`, included in the mustajabsolutions.com site config (set up by `build/server-setup.sh`). The website runs from `/var/www/Mustajab-Solutions` with pm2 (`mustajabsolutions`); it runs branch `main`, which includes the Forex Insight product page and /downloads. The server's GitHub token is dead, so push branches to the server repo over SSH. Each further upload still needs the owner's go-ahead.
 
 ## Feature history (in order)
 
@@ -129,3 +159,4 @@ forex-insight/
 7. **Weekend-aware** (1.3.1): the broker offset is no longer learned from frozen weekend ticks; spikes, the chip, the chart header, the Sessions axis and the News status know when the market is closed.
 8. **Update prompt** (1.4.0): updates are offered with Update now / In 1 hour / Tomorrow instead of installing silently; the menu shows "Install update x.y.z" while one waits.
 9. **New logo** (1.4.1): the Mustajab Solutions "m" with candles in its legs, released together with the update prompt.
+10. **Trade setups** (1.5.0): the owner's strategies as switchable watchers with a Setups tab, chart drawing, Windows notifications and a chip alert. First strategy: Trend Retest. Its rules were loosened in 1.5.1 after the owner's feedback.
