@@ -1,7 +1,7 @@
 {
-    "version":  "1.4.1",
-    "url":  "https://www.mustajabsolutions.com/download/ForexInsight-Setup-1.4.1.exe",
-    "sha256":  "a1ecfc7f3b6c028d3e0ab895c56555add03ec1f34cdf20239d5f97e9c93cb1f6",
-    "notes":  "New Mustajab Solutions logo. Updates ask first: Update now, in 1 hour, or tomorrow.",
-    "published":  "2026-12-21T06:08:27Z"
+    "version":  "1.5.1",
+    "url":  "https://www.mustajabsolutions.com/download/ForexInsight-Setup-1.5.1.exe",
+    "sha256":  "55a102160503ccf786f8c1d943233777784704eb45a66a87603cf0a2a9d5a5e9",
+    "notes":  "New Setups tab: switch on the Trend Retest strategy to get a Windows notification when a trade setup forms. Alerts only, it never trades. Off by default.",
+    "published":  "2026-12-23T03:37:46Z"
 }
