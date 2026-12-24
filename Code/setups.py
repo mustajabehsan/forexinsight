@@ -13,17 +13,33 @@ a main level of the big chart, in the direction of the trend.
                carries price to the level; the alert says which ones do agree.
   2. Level     price pulls back to a main support/resistance zone of the 4H or
                1H chart and respects it: no 15m candle closes through it.
-  3. Break     the pullback fails: a 1m or 5m candle closes beyond its last swing.
-  4. Retest    price leaves the level it broke, then comes back to it. (Closing
-               back over it before leaving was a false break: wait for the next.)
+  3. Break     from that level the pullback fails: a 5m candle closes beyond its
+               last swing. (Closing well back over it: a false break, wait for
+               the next.)
+  4. Retest    price leaves the level it broke, then comes back to it.
   5. Sweep     not a condition, with one exception. A new session often runs the
                last session's high or low first, so in the first hours after
                Asia, London or New York opens a sell waits while the last
                session's high is untaken within the stop's reach (a buy: its
                low). Any other sweep is only noted.
-  6. Candle    a good reversal candle on 1m or 5m closes in the trend's
-               direction. That is the entry: stop beyond the retest's extreme,
-               never more than 40 pips; target 100 pips.
+  6. Candle    a good reversal candle on 5m closes back beyond the broken level.
+               The stop belongs beyond the retest's extreme, and beyond a high
+               just over it.
+  7. Entry     at that close, if the stop is at most 40 pips away. If it is
+               further, the entry waits until price has come back to 40 pips from
+               the same stop, for as long as the setup holds. Target 100 pips.
+The break, the retest and the candle are all read on the 5m chart, so whoever
+opens it there sees what the strategy saw. (Breaks and candles of the 1m chart
+counted until 1.5.1: more than half of those setups had no break on 5m at all.)
+
+1H Trend Retest (the owner's too) is the same engine with other Rules, for the
+other direction: with the 1H and 30m trend while the 4H goes the other way. So
+while the 4H falls and the 1H rises, one looks for a sell and the other for a
+buy. Its trades go against the big trend, so it asks for more and aims for less:
+  - Trend      the 1H sets the direction, and only while the 4H trends the other
+               way. The 30m and 15m have to trend with it when it enters.
+  - Target     3 times the risk or, if a main 4H/1H level stands in the way,
+               2 times; never more than 100 pips.
 
 Prices are handled "as a sell": for a buy every price is negated, so highs
 become lows and one set of rules serves both directions.
@@ -47,7 +63,8 @@ from sessions import windows
 
 SEC = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1H": 3600, "4H": 14400}
 SELL, BUY = 1, -1                 # also the sign that turns a price into sell form
-TREND_TFS = ("4H", "1H", "30m")
+TREND_TFS = ("4H", "1H", "30m", "15m")          # the biggest first
+ARROW = {SELL: "▼", BUY: "▲", 0: "–"}
 
 # stages, in order
 TREND, LEVEL, BREAK, RETEST, CONFIRM, ACTIVE = range(6)
@@ -57,25 +74,29 @@ TREND, LEVEL, BREAK, RETEST, CONFIRM, ACTIVE = range(6)
 class Rules:
     """Every number the strategy uses. The pip distances are the owner's; the
     others are in average candle ranges, so they scale with volatility."""
-    stop_max: float = 40        # pips: a setup that needs a wider stop is skipped
+    stop_max: float = 40        # pips: a setup that needs more waits for a better price
     stop_min: float = 20        # pips: a tighter stop sits inside normal candle noise
     target: float = 100         # pips
-    trend_k: int = 3            # candles each side that confirm a 30m/1H/4H swing
+    charts: tuple = TREND_TFS[:3]       # the trends it looks at, the biggest first
+    lead: str = "4H"            # the one it trades with. If that isn't the biggest: only while
+                                # the biggest goes another way (else both find the same setups)
+    agree: tuple = ()           # charts that have to trend its way too when it enters
+    ratios: tuple = ()          # targets as multiples of the risk, up to `target` pips: the
+                                # first one that ends before the next main level, else the last
+    trend_k: int = 3            # candles each side that confirm a swing of those charts
     level_tfs: tuple = ("4H", "1H")
     level_tests: int = 2        # rejections a zone needs (the chart's S/R zones)
     reach: float = 0.1          # a pullback has reached a zone within this many 1H ranges
-    bos_tfs: tuple = ("1m", "5m")
+    held: float = 0.25          # the leg that breaks must have started within this many of it
+    late: float = 1.0           # a break further from the zone than this many has left without us
     swing_k: int = 2            # candles each side that confirm a 5m swing
-    swing_k1: int = 3           # ...and a 1m swing
-    away: float = 1.0           # price must leave the broken level by this much first,
-    away_bars: int = 2          # for at least this many candles,
+    back: float = 0.5           # a close back over the broken level by more than this many 5m
+                                # ranges: the break has failed
+    away: float = 0.5           # price must leave the broken level by this much first,
     near: float = 0.25          # ...then return to within this much of it
-    late: float = 1.0           # a break further from the main level than this many 1H
-                                # candle ranges has already left without us
-    entry_tfs: tuple = ("1m", "5m")
     level_h: float = 12         # hours a touched level is watched for a break
     retest_h: float = 4         # hours to wait for the retest
-    confirm_h: float = 2        # hours the retest may take to print its candle
+    confirm_h: float = 2        # hours from the retest to the entry
     open_h: float = 3           # hours after a session opens in which it is expected to
                                 # run the last session's high or low
 
@@ -159,35 +180,36 @@ def structure(h, l, c, last_hi, last_lo):
     return out
 
 
+WICK = "Rejection wick"
+
+
 def good_candle(v, i, avg):
     """The reversal candle that completes a setup, in sell form: its name, or ''.
 
-    A real candle (not much smaller than usual) that closes down, near its low,
-    and takes back at least half of the pullback candle before it, in one of
-    three shapes."""
+    A real candle (not much smaller than usual) that closes near its low. Either
+    it was thrown back from its high (then its body may be a little up), or it
+    closes down and takes back at least half of the pullback candle before it."""
     if i < 2:
         return ""
     o, h, l, c = v.o[i], v.h[i], v.l[i], v.c[i]
     o1, c1 = v.o[i - 1], v.c[i - 1]
     rng, body = h - l, o - c
-    if body <= 0 or rng < 0.8 * avg or c - l > 0.35 * rng:
+    if rng < 0.6 * avg or c - l > 0.4 * rng:
         return ""
-    if c1 > o1 and c > (o1 + c1) / 2:
+    if h - max(o, c) >= 0.5 * rng and body >= -0.15 * rng:
+        return WICK
+    if body < 0.4 * rng or c1 > o1 and c > (o1 + c1) / 2:
         return ""
-    if c1 > o1 and c < o1 and body >= 0.5 * rng:
+    if c1 > o1 and c < o1:
         return "Engulfing"                       # wipes out the last pullback candle
-    if h - o >= 0.5 * rng and h >= v.h[i - 2:i].max():
-        return "Rejection wick"                  # pushed to a new high and was thrown back
-    if body >= 0.6 * rng and c < v.l[i - 1]:
-        return "Strong close"                    # drives through the last candle's low
-    return ""
+    return "Strong close"
 
 
 @dataclass
 class Setup:
     """A completed setup. Prices are real prices, times broker-server seconds."""
     side: int
-    time: int                    # close of the entry candle
+    time: int                    # the entry: close of its candle, or the minute price came back
     tf: str
     candle: str
     entry: float
@@ -201,11 +223,16 @@ class Setup:
     bos_t: int                   # ...and the close that broke it
     bos_tf: str
     retest_t: int
+    peak: float = None           # where the main level turned price: the high (or low)...
+    peak_t: int = None           # ...of the leg that broke, and its candle
     sweep: float = None          # liquidity taken on the way...
     sweep_from: int = None       # ...the high or low it rested beyond
     sweep_t: int = None
     sweep_name: str = ""         # "Asia high"; "" for a small swing
-    trends: tuple = ()           # 4H, 1H and 30m at the entry
+    trends: tuple = ()           # 4H, 1H, 30m (and 15m, if the rules use it) at the entry
+    ahead: tuple = None          # the next main level, like `level`, if it is nearer than the
+                                 # biggest target the rules allow
+    candle_t: int = None         # close of the entry candle, if price had to come back first
     candle5: float = 0           # average 5m candle at the time, in pips
     fast: bool = False           # ...which was wider than the widest stop allowed
     status: str = "active"       # active / target / stopped
@@ -228,9 +255,40 @@ class Setup:
         return " + ".join(tf for tf, d in zip(TREND_TFS, self.trends) if d == self.side)
 
     @property
+    def zone(self):
+        """The main level it formed at: '1H resistance'."""
+        return f"{self.level[3]} {'resistance' if self.side == SELL else 'support'}"
+
+    @property
+    def next_zone(self):
+        """The main level on its way: '4H resistance', or ''."""
+        return self.ahead and f"{self.ahead[3]} {'support' if self.side == SELL else 'resistance'}" or ""
+
+    @property
+    def ahead_at(self):
+        """...and where price meets it."""
+        return self.ahead[1 if self.side == SELL else 0]
+
+    def about(self, when):
+        """'1H resistance, engulfing', with the candle's time if the entry came later."""
+        return f"{self.zone}, {self.candle.lower()}" + (
+            f" at {when(self.candle_t)}" if self.candle_t else "")
+
+    @property
+    def start(self):
+        """Its first candle worth seeing: where the main level turned price."""
+        return min(t for t in (self.bos_from, self.peak_t) if t)
+
+    @property
+    def against(self):
+        """The biggest chart, if it trends the other way: '4H', else ''."""
+        return TREND_TFS[0] if self.trends and self.trends[0] == -self.side else ""
+
+    @property
     def why(self):
-        """What speaks for it, in a few words: ['4H + 1H trend', 'Asia high swept']."""
-        return ([f"{self.trend_tfs} trend"] if self.trend_tfs else []) + (
+        """What it goes by, in a few words: ['4H + 1H trend', 'Asia high swept']."""
+        trend = f"{self.trend_tfs} trend" + (f", against the {self.against}" if self.against else "")
+        return ([trend] if self.trend_tfs else []) + (
             [f"{self.sweep_name} swept"] if self.sweep_name else [])
 
     @property
@@ -241,6 +299,11 @@ class Setup:
     def reward(self):
         return abs(self.target - self.entry) / self.pip
 
+    @property
+    def ratio(self):
+        """Risk to reward: '1:2', '1:2.5'."""
+        return f"1:{round(self.reward / self.risk, 1):g}"
+
     def pips(self, bid=None, ask=None):
         """Result in pips: final once closed, else at the current price."""
         if self.status != "active":
@@ -249,14 +312,33 @@ class Setup:
             return None
         return ((self.entry - ask) if self.side == SELL else (bid - self.entry)) / self.pip
 
-    def hit(self, high, low, spread):
-        """'stopped' / 'target' if a candle (bid prices) closes the trade, else ''.
-        Both inside one candle counts as the stop."""
+    def hit(self, high, low, spread, t):
+        """'stopped' / 'target' if a candle that closed at t (bid prices) ends the
+        trade, else ''. Both inside one candle counts as the stop. In the minute
+        price came back to the entry, only the stop counts: the rest of that
+        candle may be older than the trade."""
         if self.side == SELL:                     # a sell is closed at the ask
             stopped, done = high + spread >= self.stop, low + spread <= self.target
         else:
             stopped, done = low <= self.stop, high >= self.target
+        if self.candle_t and t <= self.time + 60:
+            done = False
         return "stopped" if stopped else "target" if done else ""
+
+
+@dataclass
+class Order:
+    """The trade a candle has completed. If its stop is too far from there, it is
+    entered where stop_max reaches it, once price comes back. Prices in sell form."""
+    entry: float
+    touch: float                 # the bid at which that is (a buy pays the ask)
+    stop: float
+    target: float
+    ahead: tuple                 # see Setup
+    needed: float                # pips from the candle's close to the stop
+    candle: str
+    candle5: float
+    time: int                    # close of the candle
 
 
 @dataclass
@@ -270,34 +352,49 @@ class Pool:
 
 
 class TrendRetest:
-    """The state machine. Feed it with on_bar() for every closed 5m and 1m
-    candle in time order (5m first when both close together). offset is the
-    broker's server time minus UTC: it places the trading sessions."""
+    """The state machine. Feed it with on_bar() for every closed candle in time
+    order; it moves on the 5m ones and looks the other charts up. Prices go to
+    enter() and track() as well, by 1m candle or live. offset is the broker's
+    server time minus UTC: it places the trading sessions."""
 
     def __init__(self, pip, rules, offset=0):
         self.pip, self.r, self.offset = pip, rules, offset
-        self.side, self.trends = 0, (0, 0, 0)
+        self.side, self.trends = 0, (0,) * len(rules.charts)
         self.live = None
         self.pools = {SELL: [], BUY: []}     # the last two sessions' Pools, newest first
         self.next_open = 0                   # when the next session opens (UTC)
         self._start()
 
+    @property
+    def reads(self):
+        """How it reads candles: engines that agree on this can share their Frames."""
+        return type(self), self.r.trend_k, self.r.swing_k
+
     def frame(self, tf, rates):
         trend = tf in TREND_TFS
-        k = self.r.trend_k if trend else self.r.swing_k1 if tf == "1m" else self.r.swing_k
-        return Frame(tf, rates, k, trend)
+        return Frame(tf, rates, self.r.trend_k if trend else self.r.swing_k, trend)
 
     def _start(self):
         self.stage = LEVEL if self.side else TREND
         self.level = self.level_t = self.next_level = None
-        self.bos = self.bos_from = self.bos_t = self.bos_tf = self.peak = None
-        self.trigger = {}                    # tf -> (price, time) of the swing to break
-        self.retest_t, self.far = None, False
-        self._no_sweep()
+        self.bos = self.bos_from = self.bos_t = self.peak = self.peak_t = None
+        self.trigger = None                  # the swing a close has to break
+        self.retest_t, self.far, self.pulled = None, False, False
+        self._no_retest()
 
-    def _no_sweep(self):
+    def _no_retest(self):
         self.sweep = None                    # (price, candle, time, name) the retest has taken
         self.wait_for = None                 # the Pool that should be swept first
+        self.order = None                    # the Order that waits for a better price
+
+    def _direction(self):
+        """The side to trade: the leading chart's trend (see Rules.lead)."""
+        lead = self.trends[self.r.charts.index(self.r.lead)]
+        return lead if self.r.lead == self.r.charts[0] or lead != self.trends[0] else 0
+
+    def _missing(self):
+        """Charts that still have to turn its way before it may enter."""
+        return [tf for tf, d in zip(self.r.charts, self.trends) if tf in self.r.agree and d != self.side]
 
     def _levels(self, F, t):
         """Main levels in sell form: (lo, hi, tests, tf)."""
@@ -311,103 +408,110 @@ class TrendRetest:
     # candles ------------------------------------------------------------------
     def on_bar(self, F, tf, i, spread=0.0):
         """Advance by one closed candle; returns a Setup when one completes."""
+        if tf != "5m":
+            return None
         f = F[tf]
         t = int(f.t[i]) + f.sec
-        fine = tf == ("1m" if "1m" in F else "5m")   # the candles that follow price: a 5m
-        # candle's high may date from before the break, its 1m candles are in order
         if t - self.offset >= self.next_open:
-            self._session_opened(F["5m"], t)
-        if fine:
-            for side, pools in self.pools.items():
-                for p in pools:
-                    if p.taken is None and f.sides[side].h[i] > p.price:
-                        p.taken = t
+            self._session_opened(f, t)
+        for side, pools in self.pools.items():
+            for p in pools:
+                if p.taken is None and f.sides[side].h[i] > p.price:
+                    p.taken = t
         if self.live is not None:
             return None
-        if tf == "5m":
-            self.trends = tuple(int(F[k].trend[F[k].last(t)]) for k in TREND_TFS)
-            side = self.trends[0]            # the biggest timeframe leads
-            self.avg1h = F["1H"].avg[F["1H"].last(t)]
-            if side != self.side:
-                self.side = side
-                self._start()
+        self.trends = tuple(int(F[k].trend[F[k].last(t)]) for k in self.r.charts)
+        self.avg1h = F["1H"].avg[F["1H"].last(t)]
+        side = self._direction()
+        if side != self.side:
+            self.side = side
+            self._start()
         if not self.side or i < 3:
             return None
         r, v = self.r, f.sides[self.side]
         h, l, c = v.h[i], v.l[i], v.c[i]
-        avg5 = F["5m"].avg[i if tf == "5m" else F["5m"].last(t)]
-
-        if self.stage == LEVEL:
-            if tf == "5m":
-                self._look_for_level(F, v, i, t)
-            return None
 
         # the level has to hold: a 15m close through it means it broke
-        if tf == "5m" and self.stage >= BREAK:
+        if self.stage >= BREAK:
             k = F["15m"].last(t)
             if F["15m"].sides[self.side].c[k] > self.level[1] and F["15m"].t[k] >= self.level_t - 900:
                 self._start()
-                self._look_for_level(F, v, i, t)
-                return None
+        if self.stage == LEVEL:
+            self._look_for_level(F, v, i, t)
+            return None
 
         if self.stage == BREAK:
             if t - self.level_t > r.level_h * 3600:
                 self._start()
-            elif tf in r.bos_tfs:
+            else:
                 self._look_for_break(v, f, i, t)
             return None
 
-        if tf == "5m" and c > self.peak:
-            # a 5m close beyond the last lower high: not a retest or a sweep, the
-            # structure turned back, so the next break is what counts. (1m closes
-            # don't: a sweep often spends minutes up there.)
+        # the break has to hold too: closing well back over the level, or beyond
+        # the high it came from, turns the structure back
+        if c > min(self.bos + r.back * self.unit, self.peak):
             self.stage = BREAK
-            self._no_sweep()
+            self._no_retest()
             return None
 
+        self.pulled = self.pulled or c > v.o[i]        # a candle against the break: it comes back
         if self.stage == RETEST:
-            if fine:
-                self.low = min(self.low, l)
-            if (fine and self.far and h >= self.bos - r.near * self.unit
-                    and t > self.bos_t + r.away_bars * SEC[self.bos_tf]):
+            if self.far and h >= self.bos - r.near * self.unit:
                 self.stage, self.retest_t, self.top = CONFIRM, t, h
-            elif tf == self.bos_tf and not self.far and c > self.bos:
-                self.stage = BREAK           # closed back before it got away: a false break
-                return None
             else:
+                self.low = min(self.low, l)
                 self.far = self.far or self.bos - self.low >= r.away * self.unit
-                gone = self.bos - self.low >= r.target * self.pip
-                if gone or t - self.bos_t > r.retest_h * 3600:
-                    self._start()
-                elif tf in r.bos_tfs:
+                if self.bos - self.low >= r.target * self.pip or t - self.bos_t > r.retest_h * 3600:
+                    self._start()            # it ran without us, or never came back
+                else:
                     self._look_for_break(v, f, i, t)       # a newer, closer break
                 return None
 
         # in the retest: liquidity first, then the candle
-        if fine:
-            self.top, self.low = max(self.top, h), min(self.low, l)
-        if self.bos - self.low >= r.target * self.pip:
-            self._start()                                     # the move ran without us
+        self.top, self.low = max(self.top, h), min(self.low, l)
+        start = max(self.bos, self.order.entry) if self.order else self.bos
+        if start - self.low >= r.target * self.pip or t - self.retest_t > r.confirm_h * 3600:
+            self._start()                    # it ran without us, or took too long
             return None
-        if t - self.retest_t > r.confirm_h * 3600:
-            self._start()
+        self._watch_liquidity(v, f, i, t)
+        if self.wait_for is not None or self._missing():
+            self.order = None                # it takes a new candle after that
             return None
-        if fine:
-            self._watch_liquidity(F, t, c)
-        if tf not in r.entry_tfs or self.wait_for is not None or f.t[i] < self.bos_t:
-            return None
-        held = self.bos if self.sweep is None else self.sweep[0]
-        if c >= held or v.h[i - 1:i + 1].max() < held - r.near * self.unit:
+        if c >= self.bos or v.h[i - 1:i + 1].max() < self.bos - r.near * self.unit:
             return None               # not back below the level yet, or no longer at it
         name = good_candle(v, i, f.avg[i])
-        if not name:
+        if not name or not (self.pulled or name == WICK):     # still falling: no retest to see
             return None
-        entry = c if self.side == SELL else c - spread        # a buy pays the ask
-        stop = max(self.top + max(0.05 * avg5, 1 * self.pip) + (spread if self.side == SELL else 0),
-                   entry + r.stop_min * self.pip)
-        if stop - entry > r.stop_max * self.pip:
+        close = c if self.side == SELL else c - spread        # a buy pays the ask
+        stop = self._stop(v, f, i, close, spread if self.side == SELL else 0)
+        entry = max(close, stop - r.stop_max * self.pip)
+        order = Order(entry, entry + c - close, stop, *self._target(F, t, entry, stop),
+                      (stop - close) / self.pip, name, f.avg[i] / self.pip, t)
+        if entry > close:
+            self.order = order
             return None
-        return self._complete(t, tf, name, entry, stop, avg5 / self.pip)
+        return self._complete(t, order)
+
+    def _stop(self, v, f, i, entry, spread):
+        """Beyond the retest's high. Stops rest over the other highs since the
+        break began, so if one is just above, ours goes beyond that one as well."""
+        room = max(0.1 * f.avg[i], self.pip) + spread
+        top = self.top
+        for j in range(i - 1, int(np.searchsorted(f.t, self.peak_t)) - 1, -1):
+            if v.h[j] > max(top, v.h[j - 1]) and v.h[j] + room - entry <= self.r.stop_max * self.pip:
+                top = v.h[j]
+        return max(top + room, entry + self.r.stop_min * self.pip)
+
+    def _target(self, F, t, entry, stop):
+        """The target, and the main level that comes before the biggest one allowed
+        (price often turns there), if any."""
+        most = self.r.target * self.pip
+        if not self.r.ratios:
+            return entry - most, None
+        ways = [min(k * (stop - entry), most) for k in self.r.ratios]
+        ahead = max((z for z in self._levels(F, t) if z[1] < entry), key=lambda z: z[1], default=None)
+        room = entry - ahead[1] if ahead else np.inf
+        return entry - next((w for w in ways if w <= room), ways[-1]), ahead if room < ways[0] else None
 
     def _session_opened(self, f5, t):
         """Asia, London or New York has opened: note the high and low of the two
@@ -442,43 +546,40 @@ class TrendRetest:
         hit = [z for z in levels if came < z[0] <= high and held <= z[1]]
         if hit:
             self.level = max(hit, key=lambda z: (z[2] * (2 if z[3] == "4H" else 1)))
-            self.level_t, self.stage, self.trigger = t, BREAK, {}
+            self.level_t, self.stage, self.trigger = t, BREAK, None
         self.next_level = min((z for z in levels if z[0] > v.c[i]), key=lambda z: z[0], default=None)
 
     def _look_for_break(self, v, f, i, t):
-        """A close beyond the last swing of the pullback."""
+        """A close beyond the last swing of the pullback, by a leg that came from
+        the main level."""
         j = v.trough[i]
         if j < 0:
             return
-        self.trigger[f.tf] = (v.l[j], int(f.t[j])) if v.c[i] >= v.l[j] else None
+        self.trigger = v.l[j] if v.c[i] >= v.l[j] else None
         if not v.c[i] < v.l[j] <= v.c[i - 1]:
             return
         if self.stage == RETEST and v.l[j] >= self.bos:
             return
-        if self.level[0] - v.l[j] > self.r.late * self.avg1h:
-            return
         seg = v.h[j:i + 1]
-        self.bos, self.bos_from, self.bos_t = v.l[j], int(f.t[j]), t
-        self.bos_tf, self.unit = f.tf, f.avg[i]
+        if (self.level[0] - v.l[j] > self.r.late * self.avg1h
+                or self.level[0] - seg.max() > self.r.held * self.avg1h):
+            return
+        self.bos, self.bos_from, self.bos_t, self.unit = v.l[j], int(f.t[j]), t, f.avg[i]
         self.peak, self.peak_t = float(seg.max()), int(f.t[j + int(seg.argmax())])
         self.low, self.far = v.l[i], self.bos - v.l[i] >= self.r.away * f.avg[i]
-        self._no_sweep()
+        self.pulled = False
+        self._no_retest()
         self.stage = RETEST
 
-    def _watch_liquidity(self, F, t, c):
-        """Stops rest above the highs between the break and the retest, and above
-        the last sessions' highs. Note the highest one the retest has taken. Only
-        one is worth waiting for: the last session's, while a new session is
-        opening and our own stop would sit within its reach."""
-        pools = {self.peak: (self.peak_t, "")}
-        for tf in ("5m", "1m"):
-            if tf in F:
-                f = F[tf]
-                v, mark = f.sides[self.side], f.is_hi if self.side == SELL else f.is_lo
-                a, n = int(np.searchsorted(f.t, self.peak_t)), f.last(t)
-                for j in range(a, n - f.k + 1):
-                    if mark[j] and int(f.t[j]) + f.sec <= self.retest_t - 60:
-                        pools[float(v.h[j])] = (int(f.t[j]), "")
+    def _watch_liquidity(self, v, f, i, t):
+        """Stops rest above the highs since the break began, and above the last
+        sessions' highs. Note the highest one the retest has taken. Only one is
+        worth waiting for: the last session's, while a new session is opening and
+        our own stop would sit within its reach."""
+        a = int(np.searchsorted(f.t, self.peak_t))
+        n = int(np.searchsorted(f.t, self.retest_t - f.sec))       # the retest's first candle
+        pools = {float(v.h[j]): (int(f.t[j]), "") for j in range(a, n - 1)
+                 if v.h[j] > v.h[j - 1] and v.h[j] >= v.h[j + 1]}
         for p in self.pools[self.side]:
             if p.taken is None or p.taken >= self.retest_t:
                 pools[p.price] = (p.at, p.name)
@@ -487,7 +588,7 @@ class TrendRetest:
             self.sweep = (top, pools[top][0], t, pools[top][1])
         self.wait_for = next((p for p in self.pools[self.side] if p.taken is None
                               and t - p.opened <= self.r.open_h * 3600
-                              and p.price <= c + self.r.stop_max * self.pip), None)
+                              and p.price <= v.c[i] + self.r.stop_max * self.pip), None)
 
     def _swept(self, c):
         """The liquidity to name at price c: (price, candle, time, name) or None.
@@ -507,26 +608,40 @@ class TrendRetest:
         lo, hi, q, tf = z
         return (float(lo), float(hi), q, tf) if self.side == SELL else (float(-hi), float(-lo), q, tf)
 
-    def _complete(self, t, tf, name, entry, stop, candle5):
-        swept = self._swept(entry) or (None, None, None, "")
+    def _complete(self, t, o):
+        """Order o is entered at time t: at its candle's close, or later."""
+        swept = self._swept(o.entry) or (None, None, None, "")
         self.live = Setup(
-            side=self.side, time=t, tf=tf, candle=name, entry=self.real(entry), stop=self.real(stop),
-            target=self.real(entry - self.r.target * self.pip), pip=self.pip,
+            side=self.side, time=t, tf="5m", candle=o.candle, entry=self.real(o.entry),
+            stop=self.real(o.stop), target=self.real(o.target), pip=self.pip,
             level=self.real_level(self.level), level_t=self.level_t,
-            bos=self.real(self.bos), bos_from=self.bos_from, bos_t=self.bos_t, bos_tf=self.bos_tf,
-            retest_t=self.retest_t, sweep=self.real(swept[0]), sweep_from=swept[1], sweep_t=swept[2],
-            sweep_name=swept[3], trends=self.trends, candle5=float(candle5),
-            fast=bool(candle5 > self.r.stop_max))
-        self.stage = ACTIVE
+            bos=self.real(self.bos), bos_from=self.bos_from, bos_t=self.bos_t, bos_tf="5m",
+            retest_t=self.retest_t, peak=self.real(self.peak), peak_t=self.peak_t,
+            sweep=self.real(swept[0]), sweep_from=swept[1], sweep_t=swept[2], sweep_name=swept[3],
+            trends=self.trends, ahead=o.ahead and self.real_level(o.ahead),
+            candle_t=o.time if o is self.order else None, candle5=float(o.candle5),
+            fast=bool(o.candle5 > self.r.stop_max))
+        self.stage, self.order = ACTIVE, None
         return self.live
 
+    def enter(self, high, low, t):
+        """The price of a 1m candle that opened at t (or of a tick: high = low = bid),
+        after every candle before it. Returns the Setup that waited for it, if any:
+        entered in that minute, whether a live tick or the closed candle showed it."""
+        o = self.order
+        if o is None or t >= self.retest_t + self.r.confirm_h * 3600 + 300:
+            return None                      # (too late: on_bar() ends it, but not over a weekend)
+        if (high if self.side == SELL else -low) < o.touch:
+            return None
+        return self._complete(int(t) // 60 * 60, o)
+
     def track(self, high, low, t, spread=0.0):
-        """Follow the open setup through a candle (or a tick: high = low = bid).
+        """Follow the open setup through a candle that closed at t (or a tick).
         Returns it when it reaches its stop or target."""
         su = self.live
-        if su is None or t <= su.time:
+        if su is None or t < su.time:        # the same second: a price just after the entry
             return None
-        how = su.hit(high, low, spread)
+        how = su.hit(high, low, spread, t)
         if not how:
             return None
         su.status, su.closed_t = how, t
@@ -535,21 +650,33 @@ class TrendRetest:
         return su
 
     # for the screen -------------------------------------------------------------
+    @property
+    def idle(self):
+        """What has to change before it looks for a trade at all; '' if it does."""
+        if self.side or self.live:
+            return ""
+        lead, big = self.r.lead, self.r.charts[0]
+        way = ARROW[self.trends[self.r.charts.index(lead)]]
+        if way == ARROW[0]:
+            return f"Waiting for the {lead} chart to show a trend"
+        return f"{big} {way} and {lead} {way} agree now. Starts when the {lead} turns against the {big}"
+
     def steps(self, fmt, when):
         """Where the strategy stands: [(name, state, note, text)].
 
         state is "done", "now", "todo" or "none" (not needed this time); note is
         a short fact, text says what the current step waits for. fmt formats a
         price, when a server time."""
-        arrow = {SELL: "▼", BUY: "▲", 0: "–"}
         sell, su = self.side == SELL, self.live
         kind = "resistance" if sell else "support"
         beyond, back = ("below", "up") if sell else ("above", "down")
-        at = CONFIRM + 1 if self.stage == CONFIRM and self.wait_for is None else self.stage
+        at, o = self.stage, self.order
+        if at == CONFIRM and self.wait_for is None:
+            at = CONFIRM + (2 if o else 1)
         zone = lambda z: f"{fmt(z[0])} – {fmt(z[1])}"
 
-        trend = "  ".join(f"{tf} {arrow[d]}" for tf, d in zip(TREND_TFS, self.trends))
-        rows = [["Trend", trend, "Waiting for the 4H chart to show a trend"]]
+        trend = "  ".join(f"{tf} {ARROW[d]}" for tf, d in zip(TREND_TFS, self.trends))
+        rows = [["Trend", trend, self.idle]]
 
         z = self.level or self.next_level
         z = su.level if su else z and self.real_level(z)
@@ -557,13 +684,11 @@ class TrendRetest:
                      f"Waiting for a pullback {back} to {z[3]} {kind} {zone(z)}" if z else
                      f"Waiting for a pullback {back} to a main {kind}"])
 
-        swings = [q[0] for q in self.trigger.values() if q]
-        first = f" {fmt(self.real(max(swings)))}" if swings else \
+        first = f" {fmt(self.real(self.trigger))}" if self.trigger is not None else \
             f" the last swing {'low' if sell else 'high'}"
-        bos, bos_t, bos_tf = ((su.bos, su.bos_t, su.bos_tf) if su else
-                              (self.real(self.bos), self.bos_t, self.bos_tf))
-        rows.append(["Break", f"{fmt(bos)}  ({bos_tf}, {when(bos_t)})" if bos else "",
-                     f"Holding {kind}: waiting for a 1m or 5m close {beyond}{first}"])
+        bos, bos_t = (su.bos, su.bos_t) if su else (self.real(self.bos), self.bos_t)
+        rows.append(["Break", f"{fmt(bos)}  ({when(bos_t)})" if bos else "",
+                     f"Holding {z[3] if z else 'main'} {kind}: waiting for a 5m close {beyond}{first}"])
 
         rt = su.retest_t if su else self.retest_t
         rows.append(["Retest", when(rt) if rt else "",
@@ -580,9 +705,15 @@ class TrendRetest:
         rows.append(["Sweep", f"{name or fmt(swept)} taken" if swept else f"{p.name} open" if p else "",
                      f"Retesting: waiting for the {p.name} at {fmt(self.real(p.price))} to be swept"
                      if p else ""])
-        rows.append(["Candle", f"{su.candle}  ({su.tf})" if su else "",
-                     f"Retesting: waiting for a {'bearish' if sell else 'bullish'} "
-                     "reversal candle on 1m or 5m"])
+        candle, candle_t = (su.candle, su.candle_t or su.time) if su else (o.candle, o.time) if o else ("", 0)
+        turn = " and ".join(self._missing())
+        rows.append(["Candle", f"{candle}  ({when(candle_t)})" if candle else "",
+                     f"Retesting {fmt(bos)}: waiting for " + (
+                         f"the {turn} trend to turn {'down' if sell else 'up'} too" if turn else
+                         f"a {'bearish' if sell else 'bullish'} reversal candle on 5m") if bos else ""])
+        rows.append(["Entry", fmt(su.entry) if su else "",
+                     f"Waiting for price to come back {back} to {fmt(self.real(o.entry))}, where the "
+                     f"stop is {self.r.stop_max:.0f} pips, not {o.needed:.0f}" if o else ""])
 
         out = []
         for k, (name, note, text) in enumerate(rows):
@@ -596,7 +727,8 @@ class TrendRetest:
 
     def marks(self):
         """What to draw on the chart while a setup forms: [(kind, lo, hi, from, text)]
-        with kind "level", "bos" or "pool" and `from` a server time (None: all along)."""
+        with kind "level", "bos", "pool" or "entry" (lo and hi: the entry and its
+        stop) and `from` a server time (None: all along)."""
         out = []
         if self.live is not None or not self.side:
             return out
@@ -613,25 +745,35 @@ class TrendRetest:
             q = self.wait_for
             p = self.real(q.price)
             out.append(("pool", p, p, q.at, f"{q.name} · waiting for sweep"))
+        if self.order:
+            a, b = self.real(self.order.entry), self.real(self.order.stop)
+            out.append(("entry", min(a, b), max(a, b), self.order.time,
+                        f"{'SELL' if self.side == SELL else 'BUY'} waiting"))
         return out
 
 
 # Strategies ---------------------------------------------------------------------
 @dataclass(frozen=True)
 class Strategy:
-    """An entry of the Setups tab. To add a strategy, write an engine with
-    TrendRetest's methods (frame, on_bar, track, steps, marks, live) and list it."""
+    """An entry of the Setups tab. To add a strategy, write an engine with TrendRetest's
+    methods (reads, frame, on_bar, enter, track, steps, marks, live, idle) and list it."""
     key: str                     # its switch: cfg["setups"][key]
     name: str
     about: str                   # shown while it is off
     engine: type
     rules: Rules
+    like: str = ""               # until its switch is used, it is on when this one is
+    tag: str = ""                # marks its setups in a list with those of others
 
 
 STRATEGIES = (
     Strategy("trend_retest", "Trend Retest",
-             "Break of structure at a main 4H/1H level, retest and a good candle, with the trend",
-             TrendRetest, Rules()),
+             "5m break of structure at a main 4H/1H level, retest and a good candle, with the trend",
+             TrendRetest, Rules(), tag="4H"),
+    Strategy("trend_retest_1h", "1H Trend Retest",
+             "The same with the 1H and 30m trend, while the 4H goes the other way. Target 1:3 or 1:2",
+             TrendRetest, Rules(charts=TREND_TFS, lead="1H", agree=("30m", "15m"), ratios=(3, 2)),
+             like="trend_retest", tag="1H"),
 )
 BY_KEY = {s.key: s for s in STRATEGIES}
 
@@ -694,15 +836,16 @@ class SetupWatcher:
 
     # switches -----------------------------------------------------------------
     def is_on(self, key):
-        return bool((self.cfg.get("setups") or {}).get(key))
+        on = self.cfg.get("setups") or {}
+        return bool(on.get(key, on.get(BY_KEY[key].like)))
 
     @property
     def any_on(self):
         return any(self.is_on(s.key) for s in STRATEGIES)
 
     def toggle(self, key):
-        on = dict(self.cfg.get("setups") or {})
-        on[key] = not on.get(key)
+        on = {s.key: self.is_on(s.key) for s in STRATEGIES}
+        on[key] = not on[key]
         self.cfg["setups"] = on
         save_config(self.cfg)
 
@@ -721,6 +864,11 @@ class SetupWatcher:
     def active(self):
         """Setups still on their way to the stop or target."""
         return [r.engine.live for r in self.runners if self.state == "live" and r.engine.live]
+
+    def forming(self):
+        """What the strategies are waiting for, to draw: [(side, mark)] (see marks())."""
+        return [(r.engine.side, m) for r in self.runners if self.state == "live"
+                for m in r.engine.marks()]
 
     # running --------------------------------------------------------------------
     def reset(self):
@@ -756,12 +904,13 @@ class SetupWatcher:
         elif self.state == "history" and time.time() >= self._retry:
             self._plan()
         elif self.state == "live":
-            for r in self.runners:           # the live price reaches stops and targets first
-                su = r.engine.track(tick["bid"], tick["bid"], self.now, tick["ask"] - tick["bid"])
-                if su:
-                    self._save(su)
-            if self._sync(mt5):
+            stale = self._stale()
+            if not stale:
+                bid = tick["bid"]
                 for r in self.runners:
+                    self._price(r, bid, bid, self.now, self.now, tick["ask"] - bid)
+            elif self._sync(mt5, stale):     # what has closed counts before the live price: it may have
+                for r in self.runners:       # called an entry off, or stopped a trade while the PC slept
                     self._advance(r)
 
     def _begin(self, on):
@@ -797,12 +946,13 @@ class SetupWatcher:
             self.progress = 0.3 * (1 - len(self._jobs) / self._total)
             if not self._jobs:
                 t0 = max(int(self.raw["1m"]["time"][0]), self.now - WARM_S)
+                for tf in ORDER:
+                    self._read(tf)
                 for r in self.runners:
-                    r.F = {tf: r.engine.frame(tf, self._closed(tf)) for tf in ORDER}
                     r.seen = {"1m": t0, "5m": t0}
             return
-        end = time.perf_counter() + SLICE_S  # then replay it, a few ms per step
-        if all(self._advance(r, end) for r in self.runners):
+        end = time.perf_counter() + SLICE_S  # then replay it, a few ms per step, side by side
+        if all(self._advance(r, end) for r in sorted(self.runners, key=lambda r: r.seen["1m"])):
             self._settle_log()
             for tf in self.raw:
                 self.raw[tf] = self.raw[tf][-KEEP[tf]:]
@@ -818,12 +968,23 @@ class SetupWatcher:
         r = self.raw[tf]
         return r[r["time"].astype(np.int64) + SEC[tf] <= self.now]
 
-    def _sync(self, mt5):
+    def _read(self, tf):
+        """Give the strategies a timeframe's closed candles. Those that read them alike
+        share one Frame: finding its S/R zones is most of the work."""
+        rates, made = self._closed(tf), {}
+        for r in self.runners:
+            way = r.engine.reads
+            if way not in made:
+                made[way] = r.engine.frame(tf, rates)
+            r.F[tf] = made[way]
+
+    def _stale(self):
+        """Timeframes with a closed candle that hasn't been fetched yet."""
+        return [tf for tf in ORDER if self.slot[tf] != self.now // SEC[tf]]
+
+    def _sync(self, mt5, stale):
         """After a candle closes, fetch it on every timeframe it closed on, one
-        per step. True once there is something new and all of it is here."""
-        stale = [tf for tf in ORDER if self.slot[tf] != self.now // SEC[tf]]
-        if not stale:
-            return False
+        per step. True once all of it is here."""
         tf = stale[0]
         slot = self.now // SEC[tf]
         r = mt5.copy_rates_from_pos(self.feed.symbol, TF_CODE[tf], 0,
@@ -835,8 +996,7 @@ class SetupWatcher:
         self._merge(tf, r)
         self.raw[tf] = self.raw[tf][-KEEP[tf]:]
         self.slot[tf] = slot
-        for run in self.runners:
-            run.F[tf] = run.engine.frame(tf, self._closed(tf))
+        self._read(tf)
         return len(stale) == 1
 
     def _advance(self, r, end=None):
@@ -848,14 +1008,11 @@ class SetupWatcher:
         n = len(f1.t)
         while i < n:
             if end is not None and time.perf_counter() > end:
-                if r is self.runners[0]:
-                    done = (f1.t[i] - f1.t[0]) / max(1, f1.t[-1] - f1.t[0])
-                    self.progress = 0.3 + 0.7 * float(done)
+                done = (f1.t[i] - f1.t[0]) / max(1, f1.t[-1] - f1.t[0])
+                self.progress = max(self.progress, 0.3 + 0.7 * float(done))
                 return False
             t, spread = int(f1.t[i]) + 60, float(f1.spread[i]) * self.point
-            su = e.track(f1.h[i], f1.l[i], t, spread)
-            if su:
-                self._save(su)
+            self._price(r, f1.h[i], f1.l[i], t - 60, t, spread)
             while k < len(f5.t) and f5.t[k] + 300 <= t:
                 self._note(r, e.on_bar(r.F, "5m", k, spread))
                 r.seen["5m"] = int(f5.t[k])
@@ -865,9 +1022,18 @@ class SetupWatcher:
             i += 1
         return True
 
+    def _price(self, r, high, low, t0, t, spread):
+        """Hand a strategy the prices from t0 to t: one that waits for its price may
+        get it, an open one may end."""
+        new = r.engine.enter(high, low, t0)
+        done = r.engine.track(high, low, t, spread)
+        self._note(r, new)                   # after track(): it may be over already
+        if done:
+            self._save(done)
+
     # setups -----------------------------------------------------------------------
     def _note(self, r, su):
-        """A setup completed: alert once if its candle has only just closed."""
+        """A setup completed: alert once if that has only just happened."""
         if su is None:
             return
         su.strategy, su.symbol = r.strategy.key, self.feed.symbol
@@ -876,7 +1042,7 @@ class SetupWatcher:
         if k is not None:                    # alerted before a restart
             su.alerted = True
             self.log[k] = su
-        elif self.now - su.time <= ALERT_AGE:
+        elif self.now - su.time <= ALERT_AGE and su.status == "active":
             su.alerted = True
             self.log.append(su)
             self._save(su)
@@ -894,9 +1060,10 @@ class SetupWatcher:
                        if int(self.raw[tf]["time"][0]) <= su.time), "4H")
             for b in self._closed(tf):
                 if b["time"] >= su.time:
-                    how = su.hit(b["high"], b["low"], float(b["spread"]) * self.point)
+                    t = int(b["time"]) + SEC[tf]
+                    how = su.hit(b["high"], b["low"], float(b["spread"]) * self.point, t)
                     if how:
-                        su.status, su.closed_t = how, int(b["time"]) + SEC[tf]
+                        su.status, su.closed_t = how, t
                         break
         self._write_log()
 
@@ -912,6 +1079,7 @@ class SetupWatcher:
             out = [Setup(**{k: v for k, v in row.items() if k in names}) for row in rows]
             for su in out:
                 su.level, su.trends = tuple(su.level), tuple(su.trends)
+                su.ahead = su.ahead and tuple(su.ahead)
             return out
         except (OSError, ValueError, KeyError, TypeError):
             return []

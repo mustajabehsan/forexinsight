@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from common import APP_VERSION, DATA_DIR, resource_path
+from sessions import pk_clock
 
 FEEDS = ("https://nfs.faireconomy.media/ff_calendar_thisweek.json",
          "https://nfs.faireconomy.media/ff_calendar_nextweek.json")   # 404 until published
@@ -39,6 +40,7 @@ MT5_CHECK_S = 10           # how often the MT5 export file is checked for change
 MT5_STALE_S = 30 * 60      # an export older than this means the service isn't running
 WARN_S = 5 * 60            # chip warns this long before a high-impact release
 AFTER_S = 2 * 60           # ...and keeps the warning this long after it
+AHEAD_S = 2 * 3600         # a new trade setup mentions a release this close (most last less)
 DAY = 86400
 
 IMPACT_RANK = {"High": 3, "Medium": 2, "Low": 1, "Holiday": 0}
@@ -278,3 +280,11 @@ class NewsFeed:
             if e.utc - now > -AFTER_S and not e.all_day:
                 return e, e.utc - now
         return None
+
+    def ahead(self, currencies):
+        """'USD news 6:30 PM' if a high-impact release is due soon enough to meet
+        a trade that starts now, else ''. A spike on news can run any stop."""
+        for e in self.select(currencies, 3, time.time(), time.time() + AHEAD_S):
+            if not e.all_day:
+                return f"{e.currency} news {pk_clock(e.utc)}"
+        return ""

@@ -588,10 +588,12 @@ class SetupsView(_View):
     """The trade-setup strategies: a card each with its switch, how far the
     current setup has come and what it waits for, then the setups of the last
     week, below or, in a wide window, beside them. A click on one of those
-    shows it on the chart."""
+    shows it on the chart. In the flyout the cards are short, so that the
+    newest setups still fit below them."""
 
     TWO = 1100                    # from this width: two columns
     WIDE = 760                    # from this column width each step has its facts below it
+    ROOM = 100                    # below the full cards, for a few recent setups
     MAX_W = 900                   # a wider column would only pull its contents apart
 
     def __init__(self, popup):
@@ -648,10 +650,11 @@ class SetupsView(_View):
         if w is None:
             return "", None
         tick = self.p.get_tick()
-        for su in w.active():
-            if tick:
-                v = su.pips(tick["bid"], tick["ask"])
-                return f"{su.word} from {self.p.fmt(su.entry)}: {self.pips(v)}", c["up" if v >= 0 else "down"]
+        now = [(su, su.pips(tick["bid"], tick["ask"])) for su in w.active()] if tick else []
+        if now:
+            text = "  \u00b7  ".join(f"{su.word} {self.pips(v)}" for su, v in now) if len(now) > 1 else \
+                f"{now[0][0].word} from {self.p.fmt(now[0][0].entry)}: {self.pips(now[0][1])}"
+            return text, c["up" if sum(v for _, v in now) >= 0 else "down"]
         if not w.any_on:
             return "No strategy is switched on", c["dim"]
         week = [su for su in w.recent() if su.time > w.now - WARM_S]
@@ -674,12 +677,14 @@ class SetupsView(_View):
         run = w.runner(st.key)
         if w.state != "live" or run is None:
             return "Loading", c["faint"], f"Reading the last week of candles: {w.progress:.0%}"
-        su = run.engine.live
-        if su:
-            return f"{su.word} open", c["down" if su.side == SELL else "up"], None
-        if S.feed_closed(w.now - server_offset()):
-            return "Market closed", c["faint"], None
-        return "Watching", c["up"], None
+        e = run.engine
+        if e.live:
+            return f"{e.live.word} open", c["down" if e.live.side == SELL else "up"], None
+        if e.idle or S.feed_closed(w.now - server_offset()):
+            return "Standing by" if e.idle else "Market closed", c["faint"], e.idle
+        text = next((text for kind, *_, text in e.marks() if kind == "entry"),      # "SELL waiting"
+                    f"Watching for a {'sell' if e.side == SELL else 'buy'}")
+        return text, c["down" if e.side == SELL else "up"], None
 
     # drawing ------------------------------------------------------------------
     def render(self, img, d, area):
@@ -713,10 +718,11 @@ class SetupsView(_View):
         # everything else scrolls: the strategies' cards and the recent setups
         cards = [(st, self._state(st) if w.is_on(st.key) else None) for st in STRATEGIES]
         recent = [] if w.state == "loading" else w.recent()
-        gap, row_h = round(8 * s), round(24 * s)
-        cards_h = sum(self._card_h(state) + gap for _, state in cards)
-        table_h = round(26 * s) + max(1, len(recent)) * row_h
         top = y0 + h + round(8 * s)
+        self.tight = y1 - top < (138 * len(cards) + (0 if two else self.ROOM)) * s
+        gap, row_h = round((6 if self.tight else 8) * s), round(24 * s)
+        cards_h = sum(self._card_h(st, state) + gap for st, state in cards)
+        table_h = round(26 * s) + max(1, len(recent)) * row_h
         if two:
             columns = [((x0, top, col_w, y1 - top), cards, None, cards_h),
                        ((x0 + col_w + gutter, y0, col_w, y1 - y0), (), recent, table_h)]
@@ -731,7 +737,7 @@ class SetupsView(_View):
             y = -min(round(self.scroll), max(0, content - lh))
             for st, state in some:
                 self._card(layer, ld, y, lw, st, state)
-                y += self._card_h(state) + gap
+                y += self._card_h(st, state) + gap
             if rows is not None:
                 self._recent(layer, ld, y, lw, rows, row_h)
             self.scrollbar(layer, content)
@@ -746,22 +752,27 @@ class SetupsView(_View):
         self.hits.append((r, action))
         return bool(self.p.pointer and _inside(r, *self.p.pointer))
 
-    def _card_h(self, state):
-        s = self.p.s
+    def _card_h(self, st, state):
         if state is None:
-            return round(52 * s)
-        return round((66 if state[2] else 130 if self.wide else 122) * s)
+            h = 48 if self.tight else 52
+        elif state[2]:
+            h = 48 if self.tight else 66
+        elif self.tight:                     # an open trade has a second line there
+            h = 95 if self.p.setups.runner(st.key).engine.live else 80
+        else:
+            h = 130 if self.wide else 122
+        return round(h * self.p.s)
 
     def _card(self, layer, d, y, w, st, state):
         """One strategy. state None: switched off."""
-        p, c, s = self.p, self.p.c, self.p.s
-        h, pad = self._card_h(state), round(12 * s)
+        p, c, s, tight = self.p, self.p.c, self.p.s, self.tight
+        h, pad = self._card_h(st, state), round(12 * s)
         if y > layer.height or y + h < 0:
             return
         bg = _mix(c["bg"], c["track"], 0.75)
         p._paste_pill(layer, (0, y, w - round(6 * s), y + h), bg, 7)
         w -= round(6 * s)
-        cy = y + round(17 * s)
+        cy = y + round((16 if tight else 17) * s)
         d.text((pad, cy), st.name, font=p.f_tab, fill=c["fg"] if state else c["dim"], anchor="lm")
         sw = switch_sprite(s, bool(state), c["tab_on"], c["tab_on_fg"], c["dim"])
         sx, sy = w - pad - sw.width, round(cy - sw.height / 2)
@@ -769,8 +780,8 @@ class SetupsView(_View):
         self._hit((sx - pad, y, w, sy + sw.height + round(6 * s)), lambda: self.p.setups.toggle(st.key))
         room = w - pad * 2
         if state is None:
-            d.text((pad, y + round(35 * s)), _fit(p.f_axis, st.about, room), font=p.f_axis,
-                   fill=c["dim"], anchor="lm")
+            d.text((pad, y + round((34 if tight else 35) * s)), _fit(p.f_axis, st.about, room),
+                   font=p.f_axis, fill=c["dim"], anchor="lm")
             return
         # what it is doing
         text, col, message = state
@@ -781,22 +792,28 @@ class SetupsView(_View):
         dx = r[0] + round(9 * s)
         p._paste_pill(layer, (dx - dot, cy - dot, dx + dot, cy + dot), col, 2.5)
         d.text((r[0] + round(16 * s), cy), text, font=p.f_small, fill=_mix(col, c["fg"], 0.25), anchor="lm")
-        ru = st.rules
-        plan = f"Stop up to {ru.stop_max:.0f} pips, target {ru.target:.0f} pips"
-        if p.setups.state not in ("off", "unsupported") and p.feed.info:
-            plan = (f"Stop up to {ru.stop_max:.0f} pips ({self._money(ru.stop_max)})  \u00b7  "
-                    f"Target {ru.target:.0f} pips ({self._money(ru.target)})")
-        d.text((pad, y + round(33 * s)), _fit(p.f_axis, plan, room), font=p.f_axis, fill=c["dim"], anchor="lm")
+        run = p.setups.runner(st.key) if p.setups.state == "live" else None
+        steps = run.engine.steps(p.fmt, self._clock) if run else ()
+        if not tight:
+            ru, money = st.rules, lambda pips: ""
+            if p.setups.state not in ("off", "unsupported") and p.feed.info:
+                money = lambda pips: f" ({self._money(pips)})"
+            ways = " or ".join(f"1:{k:g}" for k in ru.ratios)
+            plan = (f"Stop up to {ru.stop_max:.0f} pips{money(ru.stop_max)}  \u00b7  Target "
+                    f"{ways + ', up to ' if ways else ''}{ru.target:.0f} pips{money(ru.target)}")
+            d.text((pad, y + round(33 * s)), _fit(p.f_axis, plan, room), font=p.f_axis,
+                   fill=c["dim"], anchor="lm")
+        elif steps:                          # instead of the facts below: which way the charts trend
+            text = _fit(p.f_small, steps[0][2], sx - r[2] - round(20 * s))
+            d.text((sx - round(10 * s), cy), text, font=p.f_small, fill=c["dim"], anchor="rm")
         if message:
-            d.text((pad, y + round(51 * s)), _fit(p.f_axis, message, room), font=p.f_axis,
-                   fill=c["fg"], anchor="lm")
+            d.text((pad, y + round((34 if tight else 51) * s)), _fit(p.f_axis, message, room),
+                   font=p.f_axis, fill=c["fg"], anchor="lm")
             return
 
         # the steps: done, the one it is waiting for, still to come
-        run = p.setups.runner(st.key)
-        steps = run.engine.steps(p.fmt, self._clock)
-        n, ny = len(steps), y + round(54 * s)
-        wide = self.wide
+        n, ny = len(steps), y + round((37 if tight else 54) * s)
+        wide = self.wide and not tight
         edge = round((70 if wide else 18) * s)
         xs = [pad + edge + k * (w - 2 * (pad + edge)) / (n - 1) for k in range(n)]
         rr = round(6 * s)
@@ -819,28 +836,29 @@ class SetupsView(_View):
                     p._paste_pill(layer, (round(x) - k3, ny - k3, round(x) + k3, ny + k3), c["tab_on"], 3)
                 elif how == "none":
                     d.line((round(x - 2.5 * s), ny, round(x + 2.5 * s), ny), fill=c["faint"], width=ring)
-            d.text((x, ny + round(14 * s)), name, font=p.f_small, anchor="mm",
+            d.text((x, ny + round((13 if tight else 14) * s)), name, font=p.f_small, anchor="mm",
                    fill=c["fg"] if how == "now" else c["dim"] if how in ("done", "none") else c["faint"])
             if wide and note:
                 d.text((x, ny + round(26 * s)), note, font=p.f_small, fill=c["faint"], anchor="mm")
 
         # what it waits for, or the open trade
         su = run.engine.live
-        y1, y2 = y + round((101 if wide else 89) * s), y + round((116 if wide else 105) * s)
+        y1, y2 = (y + round(k * s) for k in ((67, 82) if tight else (101, 116) if wide else (89, 105)))
         if su:
             fmt = p.fmt
             line = (f"{su.word} from {fmt(su.entry)}  \u00b7  stop {fmt(su.stop)} ({su.risk:.0f} pips)  \u00b7  "
-                    f"target {fmt(su.target)}")
-            sub = f"{su.candle} candle on {su.tf}, {self._when(su.time)}"
-            if su.fast:
-                sub += f"  \u00b7  fast market: 5m candles average {su.candle5:.0f} pips"
-            sub = "  \u00b7  ".join([sub, *su.why])
-            self._hit((0, y + round(44 * s), w, y + h), lambda: p.show_setup(su))
+                    f"target {fmt(su.target)} ({su.reward:.0f} pips, {su.ratio})")
+            sub = [self._when(su.time), su.about(self._clock),
+                   p.news.ahead(relevant_currencies(p.feed.info)) if p.news else "",
+                   f"{su.next_zone} ahead at {fmt(su.ahead_at)}" if su.ahead else "",
+                   f"fast market: 5m candles average {su.candle5:.0f} pips" if su.fast else "", *su.why]
+            sub = "  \u00b7  ".join(part for part in sub if part)
+            self._hit((0, ny - round(10 * s), w, y + h), lambda: p.show_setup(su))
         else:
             line = next((t for _, how, _, t in steps if how == "now"), "")
             facts = [note for _, how, note, _ in steps if note and (how == "done" or steps[0][1] == "now")]
-            sub = "" if wide else "   \u00b7   ".join(facts)
-        if not sub:
+            sub = "" if wide or tight else "   \u00b7   ".join(facts)
+        if not sub and not tight:
             y1 = (y1 + y2) // 2
         d.text((pad, y1), _fit(p.f_axis, line, room), font=p.f_axis, fill=c["fg"], anchor="lm")
         if sub:
@@ -859,13 +877,19 @@ class SetupsView(_View):
                     "live": "None in the last 7 days"}.get(p.setups.state, "")
             d.text((0, y + round(26 * s) + row_h / 2), text, font=p.f_axis, fill=c["dim"], anchor="lm")
             return
-        # columns: side, time, entry, stop, target, result (right aligned)
-        x_time, x_res = round(44 * s), w - round(6 * s)
-        x_entry = x_time + round(96 * s)
+        # columns: side, time, what it was (with room), entry, stop, target, result (right aligned)
+        mark = {st.key: st.tag for st in STRATEGIES}
+        marked = len({su.strategy for su in rows}) > 1
+        x_time, x_res = round((60 if marked else 44) * s), w - round(6 * s)
+        x_why = x_time + round(96 * s)
+        why_w = round(190 * s) if w >= 560 * s else 0
+        x_entry = x_why + why_w
         step = (x_res - round(74 * s) - x_entry) / 3
         cols = [x_entry + round(k * step) for k in range(3)]
         for x, name in zip(cols, ("Entry", "Stop", "Target")):
             d.text((x, cy), name, font=p.f_small, fill=c["faint"], anchor="lm")
+        if why_w:
+            d.text((x_why, cy), "Setup", font=p.f_small, fill=c["faint"], anchor="lm")
         d.text((x_res, cy), "Result", font=p.f_small, fill=c["faint"], anchor="rm")
         y += round(24 * s)
         tick = p.get_tick()
@@ -879,7 +903,13 @@ class SetupsView(_View):
                 p._paste_pill(layer, (round(4 * s), round(cy - 7.5 * s), round(36 * s), round(cy + 7.5 * s)),
                               _mix(c["bg"], col, 0.85), 4)
                 d.text((round(20 * s), cy), su.word, font=p.f_small, fill=(255, 255, 255), anchor="mm")
+                if marked:
+                    d.text((round(41 * s), cy), mark.get(su.strategy, ""), font=p.f_small, fill=c["dim"],
+                           anchor="lm")
                 d.text((x_time, cy), self._when(su.time), font=p.f_axis, fill=c["fg"], anchor="lm")
+                if why_w:
+                    d.text((x_why, cy), _fit(p.f_axis, f"{su.zone}, {su.candle.lower()}", why_w - round(8 * s)),
+                           font=p.f_axis, fill=c["dim"], anchor="lm")
                 for x, v, k in zip(cols, (su.entry, su.stop, su.target), ("fg", "dim", "dim")):
                     d.text((x, cy), p.fmt(v), font=p.f_axis, fill=c[k], anchor="lm")
                 live = any(su is o for o in open_now)

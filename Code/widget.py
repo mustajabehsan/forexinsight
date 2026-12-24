@@ -14,7 +14,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageTk
 
 import symbols
 import theme as T
-from chart_popup import DARK, LIGHT, ChartPopup, server_offset
+from chart_popup import DARK, LIGHT, ChartPopup, clock, server_offset, server_time
 from news import WARN_S as NEWS_WARN_S, NewsFeed, install_service, relevant_currencies
 from notify import Toasts, show_card
 from sessions import feed_closed
@@ -693,13 +693,21 @@ class TaskbarWidget:
 
     # trade setups -----------------------------------------------------------
     def setup_text(self, su):
-        """A setup in words: (title, lines), for its notification."""
-        about = [BY_KEY[su.strategy].name, *su.why]
+        """A setup in words: (title, lines), for its notification. Windows shows four rows
+        below the title, so what matters least comes last."""
+        about = [f"{BY_KEY[su.strategy].name}: {su.about(lambda t: clock(server_time(t)))}"]
+        if su.against:                       # its name says which charts it goes with
+            about.append(f"against the {su.against} trend")
+        if su.ahead:
+            about.append(f"{su.next_zone} at {self.fmt(su.ahead_at)}")
+        about.append(self.news.ahead(relevant_currencies(self.feed.info)))
+        about += su.why[1:] if su.against else su.why
         if su.fast:
-            about.append(f"Fast market, {su.candle5:.0f}-pip 5m candles")
-        return (f"{su.word} {self.cfg['label']} at {self.fmt(su.entry)}",
-                (f"Stop {self.fmt(su.stop)} ({su.risk:.0f} pips)  \u00b7  Target {self.fmt(su.target)}",
-                 "  \u00b7  ".join(about)))
+            about.append(f"fast market, {su.candle5:.0f}-pip 5m candles")
+        return (f"{su.word} {self.cfg['label']} at {self.fmt(su.entry)}  \u00b7  {su.ratio}",
+                (f"Stop {self.fmt(su.stop)} ({su.risk:.0f} pips) \u00b7 "
+                 f"Target {self.fmt(su.target)} ({su.reward:.0f} pips)",
+                 " \u00b7 ".join(a for a in about if a)))
 
     def on_setup(self, su):
         """A strategy's setup has just completed (called once per setup)."""
